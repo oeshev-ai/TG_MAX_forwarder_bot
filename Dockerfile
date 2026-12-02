@@ -12,11 +12,14 @@ COPY . .
 
 RUN useradd --uid 1000 --no-create-home --shell /usr/sbin/nologin app \
     && mkdir -p /app/data \
-    && chown -R app:app /app
+    && chown -R app:app /app \
+    && chmod 755 /app/entrypoint.sh
 
 ENV PYTHONUNBUFFERED=1
 
-USER app
+# Start as root so the entrypoint can chown a root-owned bind mount, then drop
+# to uid 1000. PID 1 after exec is still the poller.
+ENTRYPOINT ["sh", "/app/entrypoint.sh"]
 
 # The bot has no HTTP port. While the container is up, PID 1 is the poller.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

@@ -23,6 +23,7 @@ DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 STORE_PATH = DATA_DIR / "channel_pairs.json"
 
 _pairs: list[dict[str, Any]] = []
+_persist_failed = False
 
 
 class PairError(Exception):
@@ -251,11 +252,25 @@ def _read() -> list[Any] | None:
 
 
 def _write(items: list[dict[str, Any]]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {"pairs": items}
-    tmp = STORE_PATH.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    tmp.replace(STORE_PATH)
+    global _persist_failed
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {"pairs": items}
+        tmp = STORE_PATH.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(STORE_PATH)
+    except OSError as exc:
+        if not _persist_failed:
+            logger.error(
+                "Cannot write channel pairs to %s (%s). Keeping %d pair(s) in memory only. "
+                "If this is Docker, ./data is not writable by uid 1000. "
+                "Rebuild and restart so the entrypoint can chown it.",
+                STORE_PATH,
+                exc,
+                len(items),
+            )
+        _persist_failed = True
+        return

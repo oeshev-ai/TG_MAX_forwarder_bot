@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -15,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "data"))
 STORE_PATH = DATA_DIR / "discovered_channels.json"
+_memory_store: dict[str, Any] | None = None
+_persist_failed = False
 
 
 def _now() -> str:
@@ -27,6 +30,8 @@ def _empty_store() -> dict[str, Any]:
 
 def load_store() -> dict[str, Any] | None:
     """Return the discovery store, or None when the file must not be overwritten."""
+    if _persist_failed and _memory_store is not None:
+        return copy.deepcopy(_memory_store)
     if not STORE_PATH.exists():
         return _empty_store()
     try:
@@ -46,13 +51,27 @@ def load_store() -> dict[str, Any] | None:
 
 
 def save_store(data: dict[str, Any]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = STORE_PATH.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    tmp.replace(STORE_PATH)
+    global _memory_store, _persist_failed
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STORE_PATH.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(STORE_PATH)
+    except OSError as exc:
+        _memory_store = copy.deepcopy(data)
+        if not _persist_failed:
+            logger.error(
+                "Cannot write discovery store to %s (%s). Keeping it in memory only. "
+                "If this is Docker, ./data is not writable by uid 1000. "
+                "Rebuild and restart so the entrypoint can chown it.",
+                STORE_PATH,
+                exc,
+            )
+        _persist_failed = True
+        return
 
 
 def _bucket(platform: str) -> str:
