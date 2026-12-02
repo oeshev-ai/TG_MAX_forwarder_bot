@@ -21,8 +21,8 @@ ENV PYTHONUNBUFFERED=1
 # to uid 1000. PID 1 after exec is still the poller.
 ENTRYPOINT ["sh", "/app/entrypoint.sh"]
 
-# The bot has no HTTP port. While the container is up, PID 1 is the poller.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD python -c "import os; os.kill(1, 0)"
+# The bot has no HTTP port. Healthy means both pollers finished a fetch recently.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+    CMD ["python", "healthcheck.py"]
 
 CMD ["python", "main.py"]

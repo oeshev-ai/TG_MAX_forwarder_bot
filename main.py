@@ -5,6 +5,7 @@ import sys
 
 import config
 import discovery
+import heartbeat
 import linking
 import max_compat
 import message_map
@@ -72,6 +73,7 @@ async def main() -> None:
     )
     discovery.log_discovery_summary()
     await asyncio.to_thread(message_map.preload)
+    heartbeat.install(max_dp, tg_bot)
 
     stop_event = asyncio.Event()
 

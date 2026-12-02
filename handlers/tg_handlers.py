@@ -311,7 +311,15 @@ def attachment_uploads(attachments) -> list[AttachmentUpload]:
 
 
 async def _existing_max_uploads(mid: str) -> list[AttachmentUpload]:
-    fetched = await max_bot.get_message(mid)
+    async def _fetch():
+        return await max_bot.get_message(mid)
+
+    fetched = await retry_async(
+        _fetch,
+        attempts=3,
+        base_delay=0.5,
+        label=f"MAX get {mid}",
+    )
     body = getattr(fetched, "body", None)
     return attachment_uploads(getattr(body, "attachments", None) if body else None)
 
@@ -485,6 +493,17 @@ async def send_to_max(
             if mid:
                 kept.append(mid)
         return list(kept), existing[len(pieces) :]
+    except BaseException:
+        linked = set(kept)
+        orphaned = [mid for mid in (edit_mids or []) if mid and mid not in linked]
+        if kept and orphaned:
+            logger.error(
+                "Partial MAX edit linked only %s; message(s) %s stay in the channel "
+                "with no mapping",
+                list(kept),
+                orphaned,
+            )
+        raise
     finally:
         try:
             _link_published(
@@ -523,7 +542,7 @@ async def _flush_album(album_key: str, version: int) -> None:
     tg_chat_id = messages[0].chat.id
 
     async def _send_album() -> None:
-        mids, _dropped = await send_to_max(
+        _mids, _dropped = await send_to_max(
             max_channel_id,
             text,
             messages,
@@ -531,13 +550,6 @@ async def _flush_album(album_key: str, version: int) -> None:
             tg_chat_id=tg_chat_id,
             tg_message_ids=[m.message_id for m in messages],
         )
-        if mids:
-            message_map.link_pair(
-                tg_chat_id=tg_chat_id,
-                tg_message_ids=[m.message_id for m in messages],
-                max_chat_id=max_channel_id,
-                max_mids=mids,
-            )
         logger.info(
             "Forwarded media group %s (%d items) to MAX %s",
             album_key,
@@ -545,7 +557,7 @@ async def _flush_album(album_key: str, version: int) -> None:
             max_channel_id,
         )
 
-    forward_queue.submit(
+    await forward_queue.submit(
         _send_album(),
         name=f"tg-album-{album_key}",
         order_key=f"tg2max:{max_channel_id}",
@@ -583,7 +595,7 @@ async def flush_pending_albums() -> None:
 async def _forward_tg_post(message: TgMessage, max_channel_id: int) -> None:
     text = _message_text(message)
     rich, text_format = telegram_rich_text(message)
-    mids, _dropped = await send_to_max(
+    _mids, _dropped = await send_to_max(
         max_channel_id,
         rich or text,
         [message],
@@ -591,15 +603,6 @@ async def _forward_tg_post(message: TgMessage, max_channel_id: int) -> None:
         tg_chat_id=message.chat.id,
         tg_message_ids=[message.message_id],
     )
-    if mids:
-        message_map.link_pair(
-            tg_chat_id=message.chat.id,
-            tg_message_ids=[message.message_id],
-            max_chat_id=max_channel_id,
-            max_mids=mids,
-        )
-
-
 async def _delete_max_messages(max_channel_id: int, mids: list[str]) -> None:
     for mid in mids:
         try:
@@ -652,14 +655,7 @@ async def _edit_max_from_tg(
         tg_chat_id=message.chat.id,
         tg_message_ids=tg_message_ids,
     )
-    if kept:
-        message_map.link_pair(
-            tg_chat_id=message.chat.id,
-            tg_message_ids=tg_message_ids,
-            max_chat_id=max_channel_id,
-            max_mids=kept,
-        )
-    else:
+    if not kept:
         for tg_message_id in tg_message_ids:
             message_map.unlink_by_tg(message.chat.id, tg_message_id)
     if dropped:
@@ -697,7 +693,7 @@ async def on_channel_post(message: TgMessage) -> None:
         _schedule_album(album_key, buffer.version)
         return
 
-    forward_queue.submit(
+    await forward_queue.submit(
         _forward_tg_post(message, max_channel_id),
         name=f"tg2max-{tg_chat_id}-{message.message_id}",
         order_key=f"tg2max:{max_channel_id}",
@@ -735,7 +731,7 @@ async def on_edited_channel_post(message: TgMessage) -> None:
         message.message_id,
         len(max_mids),
     )
-    forward_queue.submit(
+    await forward_queue.submit(
         _edit_max_from_tg(message, max_channel_id, max_mids, tg_message_ids),
         name=f"tg-edit-{message.message_id}",
         order_key=f"tg2max:{max_channel_id}",

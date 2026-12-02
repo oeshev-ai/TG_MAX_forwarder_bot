@@ -15,14 +15,14 @@
 ## Что внутри
 
 - Технологии: Python 3.11, aiogram 3, maxapi, aiohttp, python-dotenv, Docker Compose
-- Архитектура: dual polling (Telegram + MAX) → handlers → очередь (до 3 задач) → send/edit/delete + mapping в `data/`
+- Архитектура: dual polling (Telegram + MAX) → handlers → очередь (3 одновременно, не больше 24 задач) → send/edit/delete + mapping в `data/`
 - Деплой: VPS + Docker Compose (`restart: unless-stopped`, volume `./data`)
 
 ## Как запустить
 
 ```bash
-git clone https://github.com/oeshev-ai/TG_MAX_forvarder_bot.git
-cd TG_MAX_forvarder_bot
+git clone https://github.com/oeshev-ai/TG_MAX_forwarder_bot.git
+cd TG_MAX_forwarder_bot
 cp example.env .env  # заполните TELEGRAM_BOT_TOKEN и MAX_BOT_TOKEN
 docker compose up -d --build
 ```

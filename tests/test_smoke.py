@@ -70,7 +70,10 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("<b>h</b>", out)
         self.assertIn("m", out)
         self.assertNotIn("<mark>", out)
-        self.assertIn('href="tg://user?id=42"', out)
+        self.assertIn("n", out)
+        self.assertNotIn("max://user", out)
+        self.assertNotIn("tg://user", out)
+        self.assertNotIn("<a", out)
 
     def test_split_long_html_keeps_closed_tags(self) -> None:
         from aiogram.enums import ParseMode
@@ -144,8 +147,8 @@ class ForwardOrderTests(unittest.TestCase):
 
         async def run() -> None:
             queue = ForwardQueue(concurrency=3)
-            queue.submit(job(1, 0.05), name="first", order_key="tg2max:1")
-            queue.submit(job(2, 0.0), name="second", order_key="tg2max:1")
+            await queue.submit(job(1, 0.05), name="first", order_key="tg2max:1")
+            await queue.submit(job(2, 0.0), name="second", order_key="tg2max:1")
             await queue.drain()
 
         asyncio.run(run())
@@ -166,13 +169,130 @@ class ForwardOrderTests(unittest.TestCase):
 
         async def run() -> None:
             queue = ForwardQueue(concurrency=3)
-            queue.submit(job(1), name="a", order_key="tg2max:1")
-            queue.submit(job(2), name="b", order_key="tg2max:2")
+            await queue.submit(job(1), name="a", order_key="tg2max:1")
+            await queue.submit(job(2), name="b", order_key="tg2max:2")
             await queue.drain()
 
         asyncio.run(run())
         self.assertEqual(order[0], ("start", 1))
         self.assertEqual(order[1], ("start", 2))
+
+    def test_pending_cap_does_not_create_another_task(self) -> None:
+        from forward_queue import ForwardQueue
+
+        async def run() -> None:
+            queue = ForwardQueue(concurrency=1, max_pending=1)
+            release = asyncio.Event()
+
+            async def job() -> None:
+                await release.wait()
+
+            await queue.submit(job(), name="hold")
+            self.assertEqual(len(queue._tasks), 1)
+            waiting = asyncio.create_task(queue.submit(job(), name="next"))
+            await asyncio.sleep(0.02)
+            self.assertFalse(waiting.done())
+            self.assertEqual(len(queue._tasks), 1)
+            release.set()
+            await waiting
+            await queue.drain()
+
+        asyncio.run(run())
+
+
+class MaxPartComposeTests(unittest.TestCase):
+    def test_plain_part_is_escaped_beside_html(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from aiogram.enums import ParseMode
+
+        from handlers import max_handlers
+
+        current = SimpleNamespace(
+            body=SimpleNamespace(
+                mid="a",
+                text="a",
+                attachments=None,
+                markup=[object()],
+                html_text="<b>a</b>",
+            ),
+            link=None,
+        )
+        other = SimpleNamespace(
+            body=SimpleNamespace(mid="b", text="x<y", attachments=None, markup=None),
+            link=None,
+        )
+
+        async def _get(mid: str):
+            self.assertEqual(mid, "b")
+            return other
+
+        async def run():
+            with mock.patch.object(max_handlers.max_bot, "get_message", _get):
+                return await max_handlers._compose_max_parts(["a", "b"], current)
+
+        text, _attachments, mode = asyncio.run(run())
+        self.assertEqual(mode, ParseMode.HTML)
+        self.assertIn("<b>a</b>", text)
+        self.assertIn("x&lt;y", text)
+        self.assertNotIn("x<y", text)
+
+
+class PartialEditMapTests(unittest.TestCase):
+    def test_failed_later_part_is_logged(self) -> None:
+        from unittest import mock
+
+        from handlers import tg_handlers
+
+        async def _edit(**kwargs):
+            if kwargs.get("message_id") == "b":
+                raise RuntimeError("edit failed")
+
+        async def run() -> None:
+            with (
+                mock.patch.object(
+                    tg_handlers,
+                    "split_max_text",
+                    return_value=[("one", False), ("two", False)],
+                ),
+                mock.patch.object(tg_handlers.max_bot, "edit_message", _edit),
+                mock.patch.object(tg_handlers.message_map, "link_pair"),
+                self.assertLogs("handlers.tg_handlers", level="ERROR") as logs,
+                self.assertRaises(RuntimeError),
+            ):
+                await tg_handlers.send_to_max(
+                    1,
+                    "text",
+                    [],
+                    edit_mids=["a", "b"],
+                    tg_chat_id=-100,
+                    tg_message_ids=[7],
+                )
+            self.assertTrue(any("no mapping" in line and "b" in line for line in logs.output))
+
+        asyncio.run(run())
+
+
+class ExistingUploadRetryTests(unittest.TestCase):
+    def test_get_message_is_retried(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from handlers import tg_handlers
+
+        calls = {"n": 0}
+
+        async def _get(_mid: str):
+            calls["n"] += 1
+            if calls["n"] < 2:
+                raise RuntimeError("temp")
+            return SimpleNamespace(body=SimpleNamespace(attachments=[]))
+
+        with mock.patch.object(tg_handlers.max_bot, "get_message", _get):
+            uploads = asyncio.run(tg_handlers._existing_max_uploads("m"))
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(uploads, [])
 
 
 class RetryTests(unittest.TestCase):
@@ -986,11 +1106,16 @@ class MediaLimitTests(unittest.TestCase):
             body = SimpleNamespace(mid="m1", text=kwargs.get("text"), attachments=[])
             return SimpleNamespace(message=SimpleNamespace(body=body))
 
+        async def _get(_mid):
+            body = SimpleNamespace(mid="m1", text="текст поста", attachments=[])
+            return SimpleNamespace(body=body)
+
         message = self._video_message(None)
         message.video.file_size = None
         with (
             mock.patch.object(tg_handlers.tg_bot, "get_file", _get_file),
             mock.patch.object(tg_handlers.max_bot, "send_message", _send),
+            mock.patch.object(tg_handlers.max_bot, "get_message", _get),
         ):
             kept, _dropped = asyncio.run(
                 tg_handlers.send_to_max(1, "текст поста", [message])

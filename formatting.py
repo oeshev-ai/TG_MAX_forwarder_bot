@@ -294,10 +294,12 @@ def adapt_html_max_to_tg(rich: str) -> str:
     rich = rich.replace("<ins>", "<u>").replace("</ins>", "</u>")
     rich = rich.replace("<h1>", "<b>").replace("</h1>", "</b>")
     rich = re.sub(r"</?mark>", "", rich, flags=re.IGNORECASE)
+    # MAX and Telegram user ids are different namespaces. Keeping max://user/<id>
+    # as tg://user?id=<id> would mention an unrelated Telegram account.
     rich = re.sub(
-        r'href="max://user/(\d+)"',
-        r'href="tg://user?id=\1"',
+        r'<a\s+[^>]*href="max://user/\d+"[^>]*>(.*?)</a>',
+        r"\1",
         rich,
-        flags=re.IGNORECASE,
+        flags=re.IGNORECASE | re.DOTALL,
     )
     return rich

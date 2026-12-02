@@ -959,9 +959,8 @@ def _extract_max_content(message) -> tuple[str | None, str, list, object | None]
 async def _compose_max_parts(mids: list[str], current) -> tuple[str, list, object | None] | None:
     """Join every part of one MAX post. None when a sibling cannot be loaded."""
     current_mid = getattr(getattr(current, "body", None), "mid", None)
-    texts: list[str] = []
+    pieces: list[tuple[str, object | None]] = []
     attachments: list = []
-    parse_mode = None
     for index, part_mid in enumerate(mids):
         if part_mid == current_mid:
             part = current
@@ -977,10 +976,19 @@ async def _compose_max_parts(mids: list[str], current) -> tuple[str, list, objec
         _part_mid, text, part_attachments, part_mode = _extract_max_content(part)
         if (index == 0 or not attachments) and part_attachments:
             attachments = part_attachments
-        texts.append(text)
-        if part_mode is not None:
-            parse_mode = part_mode
-    return "".join(texts), attachments, parse_mode
+        pieces.append((text, part_mode))
+    modes = [mode for _, mode in pieces if mode is not None]
+    if not modes:
+        return "".join(text for text, _ in pieces), attachments, None
+    if any(mode == ParseMode.HTML for mode in modes):
+        # A plain sibling still contains raw "<". Sending the join as HTML
+        # would treat that as markup, so escape every part that is not HTML.
+        merged = [
+            text if mode == ParseMode.HTML else html.escape(text)
+            for text, mode in pieces
+        ]
+        return "".join(merged), attachments, ParseMode.HTML
+    return "".join(text for text, _ in pieces), attachments, modes[0]
 
 
 def _tg_not_modified(exc: BaseException) -> bool:
@@ -1445,7 +1453,7 @@ async def on_max_channel_post(event: MessageCreated) -> None:
     if tg_channel_id is None:
         return
 
-    forward_queue.submit(
+    await forward_queue.submit(
         _forward_max_post(max_channel_id, tg_channel_id, event.message),
         name=f"max2tg-{max_channel_id}",
         order_key=f"max2tg:{tg_channel_id}",
@@ -1466,7 +1474,7 @@ async def on_max_channel_edited(event: MessageEdited) -> None:
 
     mid = event.message.body.mid if event.message.body else None
     logger.info("Edited MAX post %s — resync to TG %s", mid, tg_channel_id)
-    forward_queue.submit(
+    await forward_queue.submit(
         _forward_max_post(
             max_channel_id,
             tg_channel_id,
@@ -1542,7 +1550,7 @@ async def on_max_message_removed(event: MessageRemoved) -> None:
             mid,
         )
 
-    forward_queue.submit(
+    await forward_queue.submit(
         _delete_all(),
         name=f"max-del-{mid}",
         order_key=f"max2tg:{tg_channel_id}",

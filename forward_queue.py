@@ -16,27 +16,41 @@ class ForwardQueue:
     Jobs that share an ``order_key`` run one at a time, in submit order.
     A long post split into several MAX messages otherwise lets the next
     post slip between its parts.
+
+    ``max_pending`` counts queued and running jobs. ``submit`` waits for a
+    free slot before it creates a task, so a burst cannot pile up tasks.
     """
 
-    def __init__(self, concurrency: int = 3) -> None:
+    def __init__(self, concurrency: int = 3, max_pending: int = 24) -> None:
         self._sem = asyncio.Semaphore(concurrency)
+        self._slots = asyncio.Semaphore(max_pending)
         self._tasks: set[asyncio.Task] = set()
         self._order: dict[str, asyncio.Lock] = {}
 
-    def submit(
+    async def submit(
         self,
         coro: Coroutine[Any, Any, Any],
         *,
         name: str | None = None,
         order_key: str | None = None,
     ) -> None:
+        try:
+            await self._slots.acquire()
+        except BaseException:
+            coro.close()
+            raise
+
         async def _runner() -> None:
+            started = False
+            held = False
             lock: asyncio.Lock | None = None
-            if order_key is not None:
-                lock = self._order.setdefault(order_key, asyncio.Lock())
-                await lock.acquire()
             try:
+                if order_key is not None:
+                    lock = self._order.setdefault(order_key, asyncio.Lock())
+                    await lock.acquire()
+                    held = True
                 async with self._sem:
+                    started = True
                     try:
                         await coro
                     except asyncio.CancelledError:
@@ -46,10 +60,18 @@ class ForwardQueue:
                             "Background forward job failed (%s)", name or "job"
                         )
             finally:
-                if lock is not None:
+                if not started:
+                    coro.close()
+                if held and lock is not None:
                     lock.release()
+                self._slots.release()
 
-        task = asyncio.create_task(_runner(), name=name)
+        try:
+            task = asyncio.create_task(_runner(), name=name)
+        except BaseException:
+            self._slots.release()
+            coro.close()
+            raise
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
