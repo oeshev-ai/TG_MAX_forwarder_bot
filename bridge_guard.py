@@ -74,6 +74,7 @@ def content_fingerprint(text: str, attachments=None) -> str:
 max_outbound = IdGuard(ttl_sec=300.0)
 max_edit_outbound = IdGuard(ttl_sec=120.0)
 tg_outbound = IdGuard(ttl_sec=300.0)
+tg_edit_outbound = IdGuard(ttl_sec=120.0)
 fp_outbound = IdGuard(ttl_sec=60.0)
 
 
@@ -85,3 +86,8 @@ def own_max_echo(max_channel_id: int, mid: str | None, *, edited: bool) -> bool:
     if edited:
         return max_edit_outbound.consume(key)
     return max_outbound.seen(key)
+
+
+def own_tg_edit_echo(tg_chat_id: int, message_id: int) -> bool:
+    """True once when this Telegram edit is the echo of a message we just edited."""
+    return tg_edit_outbound.consume(f"{tg_chat_id}:{message_id}")

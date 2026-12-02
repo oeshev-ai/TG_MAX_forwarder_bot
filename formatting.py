@@ -149,7 +149,17 @@ def _safe_cut(text: str, limit: int) -> int:
     last_close = text.rfind(">", 0, cut)
     if last_open > last_close:
         cut = last_open
+    amp = text.rfind("&", 0, cut)
+    if amp >= 0:
+        semi = text.find(";", amp + 1)
+        if semi >= cut:
+            cut = amp
     return max(0, cut)
+
+
+def html_to_plain(text: str) -> str:
+    """Drop tags and decode entities. Plain fallbacks must not keep ``&amp;``."""
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
 def _split_html(text: str, limit: int) -> list[str] | None:
@@ -229,7 +239,7 @@ def split_telegram_text(
             "Text exceeds %d chars and HTML could not be split; sending plain text",
             limit,
         )
-        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        plain = html_to_plain(text)
         return [(chunk, None) for chunk in _plain_chunks(plain, limit)]
     return [(chunk, None) for chunk in _plain_chunks(text, limit)]
 
@@ -254,7 +264,7 @@ def split_max_text(
             "MAX text exceeds %d chars and HTML could not be split; sending plain text",
             limit,
         )
-        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        plain = html_to_plain(text)
         return [(chunk, False) for chunk in _plain_chunks(plain, limit)]
     return [(chunk, False) for chunk in _plain_chunks(text, limit)]
 

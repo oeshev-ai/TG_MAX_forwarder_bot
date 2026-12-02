@@ -294,5 +294,52 @@ class WizardTests(_StoreCase):
         asyncio.run(run())
 
 
+class AdminCacheTests(unittest.TestCase):
+    def test_repeat_admin_check_skips_the_api(self) -> None:
+        from types import SimpleNamespace
+
+        from aiogram.enums import ChatMemberStatus
+
+        import linking
+
+        linking._admin_cache.clear()
+        calls = {"n": 0}
+
+        async def get_chat_member(_chat_id: int, _user_id: int):
+            calls["n"] += 1
+            return SimpleNamespace(status=ChatMemberStatus.ADMINISTRATOR)
+
+        async def run() -> None:
+            bot = SimpleNamespace(get_chat_member=get_chat_member)
+            with mock.patch.object(linking, "_tg_bot", return_value=bot):
+                first = await linking._api_is_admin("tg", 5, -100)
+                second = await linking._api_is_admin("tg", 5, -100)
+                stored_at, verdict = linking._admin_cache[("tg", 5, -100)]
+                linking._admin_cache[("tg", 5, -100)] = (
+                    stored_at - linking.ADMIN_CACHE_SEC - 1,
+                    verdict,
+                )
+                third = await linking._api_is_admin("tg", 5, -100)
+            self.assertTrue(first)
+            self.assertTrue(second)
+            self.assertTrue(third)
+
+        asyncio.run(run())
+        self.assertEqual(calls["n"], 2)
+        linking._admin_cache.clear()
+
+
+class DiscoveryStoreShapeTests(_StoreCase):
+    def test_list_or_string_is_left_untouched(self) -> None:
+        for payload in ("[1, 2]", '"nope"', '{"telegram": [], "max": {}}'):
+            discovery.STORE_PATH.write_text(payload, encoding="utf-8")
+            self.assertIsNone(discovery.load_store())
+            entry = discovery.register_telegram_channel(-100, title="T")
+            self.assertIn("paired", entry)
+            self.assertEqual(discovery.STORE_PATH.read_text(encoding="utf-8"), payload)
+            self.assertEqual(discovery.list_linkable("tg"), [])
+            discovery.log_discovery_summary()
+
+
 if __name__ == "__main__":
     unittest.main()

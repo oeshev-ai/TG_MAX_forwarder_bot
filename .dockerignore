@@ -11,11 +11,15 @@ venv/
 env/
 ENV/
 
-# IDE
+# IDE and local debug logs
 .vscode/
 .idea/
+.cursor/
 *.swp
 *.swo
+
+# Tests stay in the repo and out of the image
+tests/
 
 # Git
 .git/

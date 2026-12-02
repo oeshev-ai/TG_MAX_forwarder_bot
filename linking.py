@@ -8,6 +8,7 @@ plus admin rights on the chosen channel is the check.
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 
 from aiogram.enums import ChatMemberStatus
@@ -32,6 +33,11 @@ def _max_bot():
 
 
 logger = logging.getLogger(__name__)
+
+# Menu renders ask "is this user an admin?" once per channel. Keep the answer briefly.
+ADMIN_CACHE_SEC = 60.0
+_admin_cache: dict[tuple[str, int, int], tuple[float, bool | None]] = {}
+_ADMIN_MISS = object()
 
 OTHER = {"tg": "max", "max": "tg"}
 PLATFORM_NAME = {"tg": "Telegram", "max": "MAX"}
@@ -158,8 +164,29 @@ async def notify_discovered(platform: str, user_id: int, title: str | None) -> N
         )
 
 
+def _cached_admin(platform: str, user_id: int, channel_id: int):
+    key = (platform, user_id, channel_id)
+    hit = _admin_cache.get(key)
+    if hit is None:
+        return key, _ADMIN_MISS
+    stored_at, verdict = hit
+    if time.monotonic() - stored_at >= ADMIN_CACHE_SEC:
+        _admin_cache.pop(key, None)
+        return key, _ADMIN_MISS
+    return key, verdict
+
+
 async def _api_is_admin(platform: str, user_id: int, channel_id: int) -> bool | None:
     """True/False when the API answered, None when the check is inconclusive."""
+    key, cached = _cached_admin(platform, user_id, channel_id)
+    if cached is not _ADMIN_MISS:
+        return cached
+    verdict = await _fetch_admin(platform, user_id, channel_id)
+    _admin_cache[key] = (time.monotonic(), verdict)
+    return verdict
+
+
+async def _fetch_admin(platform: str, user_id: int, channel_id: int) -> bool | None:
     if platform == "tg":
         try:
             member = await _tg_bot().get_chat_member(channel_id, user_id)

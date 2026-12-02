@@ -7,6 +7,7 @@ import config
 import discovery
 import linking
 import max_compat
+import message_map
 import pairs
 from forward_queue import forward_queue
 from loader import max_bot, max_dp, tg_bot, tg_dp
@@ -23,6 +24,22 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+
+
+def _log_done_errors(tasks) -> None:
+    """Retrieve exceptions from tasks that already finished.
+
+    ``asyncio.wait`` does not consume them. If the stopper finishes in the
+    same wait, the old branch skipped this and the exception could surface
+    later as a garbage-collection warning.
+    """
+    for task in tasks:
+        if not task.done() or task.cancelled():
+            continue
+        exc = task.exception()
+        if exc is None:
+            continue
+        logger.error("Polling crashed: %s", exc, exc_info=exc)
 
 
 async def _close_bots() -> None:
@@ -54,6 +71,7 @@ async def main() -> None:
         f": {summary}" if summary else "",
     )
     discovery.log_discovery_summary()
+    await asyncio.to_thread(message_map.preload)
 
     stop_event = asyncio.Event()
 
@@ -83,12 +101,9 @@ async def main() -> None:
         return_when=asyncio.FIRST_COMPLETED,
     )
 
+    _log_done_errors(task for task in (max_task, tg_task) if task in done)
     if stopper not in done:
         stopper.cancel()
-        for task in done:
-            exc = task.exception()
-            if exc:
-                logger.error("Polling crashed: %s", exc, exc_info=exc)
 
     logger.info("Stopping polling...")
     for task in (max_task, tg_task):
@@ -97,6 +112,7 @@ async def main() -> None:
     await asyncio.gather(max_task, tg_task, stopper, return_exceptions=True)
     await handlers.tg_handlers.flush_pending_albums()
     await forward_queue.drain()
+    await asyncio.to_thread(message_map.flush)
     await _close_bots()
     logger.info("Stopped")
 

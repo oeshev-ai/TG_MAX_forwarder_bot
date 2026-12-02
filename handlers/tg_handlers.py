@@ -8,6 +8,7 @@ from pathlib import Path
 
 from aiogram import F
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import ChatMemberUpdated
 from aiogram.types import Message as TgMessage
 from maxapi.enums.upload_type import UploadType
@@ -24,11 +25,13 @@ from bridge_guard import (
     fp_outbound,
     max_edit_outbound,
     max_outbound,
+    own_tg_edit_echo,
     tg_outbound,
 )
 from formatting import split_max_text, telegram_rich_text
 from forward_queue import forward_queue
 from loader import max_bot, tg_bot, tg_dp
+from media_limits import TG_DOWNLOAD_LIMIT
 from retry_util import retry_async
 
 logger = logging.getLogger(__name__)
@@ -184,13 +187,46 @@ def _unsupported_kind(message: TgMessage) -> str:
     return "unknown"
 
 
+def _telegram_file_size(message: TgMessage) -> int | None:
+    if message.photo:
+        size = message.photo[-1].file_size
+    else:
+        media = (
+            message.video
+            or message.video_note
+            or message.animation
+            or message.document
+            or message.audio
+            or message.voice
+        )
+        size = getattr(media, "file_size", None) if media is not None else None
+    return size if isinstance(size, int) else None
+
+
+class FileTooLarge(Exception):
+    """Telegram will not give this file to a bot. The rest of the post can go."""
+
+    def __init__(self, size: int | None) -> None:
+        self.size = size
+        super().__init__(size)
+
+
 async def _download_attachment(message: TgMessage) -> str | None:
     file_id = _telegram_file_id(message)
     suffix = _file_suffix(message)
     if not file_id or not suffix:
         return None
 
-    file_info = await tg_bot.get_file(file_id)
+    size = _telegram_file_size(message)
+    if size is not None and size > TG_DOWNLOAD_LIMIT:
+        raise FileTooLarge(size)
+
+    try:
+        file_info = await tg_bot.get_file(file_id)
+    except TelegramBadRequest as exc:
+        if "too big" in str(exc).lower():
+            raise FileTooLarge(size) from exc
+        raise
     if not file_info.file_path:
         raise RuntimeError(f"Telegram file_path is empty for file_id={file_id}")
 
@@ -280,6 +316,24 @@ async def _existing_max_uploads(mid: str) -> list[AttachmentUpload]:
     return attachment_uploads(getattr(body, "attachments", None) if body else None)
 
 
+def _link_published(
+    *,
+    tg_chat_id: int | None,
+    tg_message_ids: list[int] | None,
+    max_channel_id: int,
+    kept: list[str],
+) -> None:
+    """Remember parts that already reached MAX, including when a later part fails."""
+    if tg_chat_id is None or not tg_message_ids or not kept:
+        return
+    message_map.link_pair(
+        tg_chat_id=tg_chat_id,
+        tg_message_ids=list(tg_message_ids),
+        max_chat_id=max_channel_id,
+        max_mids=list(kept),
+    )
+
+
 async def send_to_max(
     max_channel_id: int,
     text: str,
@@ -288,14 +342,19 @@ async def send_to_max(
     text_format=None,
     edit_mids: list[str] | None = None,
     kept_attachments: list[AttachmentUpload] | None = None,
+    tg_chat_id: int | None = None,
+    tg_message_ids: list[int] | None = None,
 ) -> tuple[list[str], list[str]]:
     """Download media and send or edit a MAX post.
 
     Returns ``(kept mids in order, previous mids that were not reused)``.
     Callers delete the unused mids after the map no longer points at them.
+    Parts that were already published stay linked if a later part raises.
     """
     temp_files: list[str] = []
     attachments: list[InputMedia | AttachmentUpload | MaxLocation] = []
+    kept: list[str] = []
+    oversized = 0
     text = merge_special_text(text, messages, is_html=text_format is not None)
 
     try:
@@ -319,7 +378,18 @@ async def send_to_max(
                         message.message_id,
                         len(poll.options or []),
                     )
-                path = await _download_attachment(message)
+                try:
+                    path = await _download_attachment(message)
+                except FileTooLarge as exc:
+                    oversized += 1
+                    logger.warning(
+                        "Telegram file %s is %s bytes; bot API downloads up to %d. "
+                        "The post is forwarded without this file",
+                        message.message_id,
+                        exc.size if exc.size is not None else "unknown",
+                        TG_DOWNLOAD_LIMIT,
+                    )
+                    continue
                 if path:
                     temp_files.append(path)
                     attachments.append(InputMedia(path))
@@ -332,8 +402,16 @@ async def send_to_max(
         pieces = split_max_text(text, is_html=text_format is not None) if text else []
         existing = [mid for mid in (edit_mids or []) if mid]
         if not pieces and not attachments and not existing:
-            kinds = [_unsupported_kind(m) for m in messages]
-            logger.warning("Unsupported Telegram content, skip: %s", ", ".join(kinds))
+            if oversized:
+                logger.warning(
+                    "Telegram file is above the %d byte download limit; nothing else to forward",
+                    TG_DOWNLOAD_LIMIT,
+                )
+            else:
+                kinds = [_unsupported_kind(m) for m in messages]
+                logger.warning(
+                    "Unsupported Telegram content, skip: %s", ", ".join(kinds)
+                )
             return [], []
 
         async def _deliver(
@@ -344,8 +422,10 @@ async def send_to_max(
             part_index: int,
             part_total: int,
         ) -> str | None:
+            # An edit with no text must send "" so MAX clears the caption.
+            # None is omitted from the body, and a missing field leaves the old text.
             send_kwargs = {
-                "text": part or None,
+                "text": part if editing else (part or None),
                 "attachments": files or None,
             }
             if part and keep_html and text_format is not None:
@@ -393,19 +473,28 @@ async def send_to_max(
         if not pieces:
             editing = existing[0] if existing else None
             mid = await _deliver("", False, attachments, editing, 1, 1)
-            single = [mid] if mid else []
-            return single, existing[1:]
+            if mid:
+                kept.append(mid)
+            return list(kept), existing[1:]
 
         total = len(pieces)
-        kept: list[str] = []
         for index, (part_text, part_html) in enumerate(pieces, start=1):
             editing = existing[index - 1] if index - 1 < len(existing) else None
             files = attachments if index == 1 else None
             mid = await _deliver(part_text, part_html, files, editing, index, total)
             if mid:
                 kept.append(mid)
-        return kept, existing[len(pieces) :]
+        return list(kept), existing[len(pieces) :]
     finally:
+        try:
+            _link_published(
+                tg_chat_id=tg_chat_id,
+                tg_message_ids=tg_message_ids,
+                max_channel_id=max_channel_id,
+                kept=kept,
+            )
+        except Exception:
+            logger.exception("Failed to map MAX parts %s that were already sent", kept)
         for path in temp_files:
             if os.path.exists(path):
                 try:
@@ -439,6 +528,8 @@ async def _flush_album(album_key: str, version: int) -> None:
             text,
             messages,
             text_format=text_format,
+            tg_chat_id=tg_chat_id,
+            tg_message_ids=[m.message_id for m in messages],
         )
         if mids:
             message_map.link_pair(
@@ -497,6 +588,8 @@ async def _forward_tg_post(message: TgMessage, max_channel_id: int) -> None:
         rich or text,
         [message],
         text_format=text_format,
+        tg_chat_id=message.chat.id,
+        tg_message_ids=[message.message_id],
     )
     if mids:
         message_map.link_pair(
@@ -556,6 +649,8 @@ async def _edit_max_from_tg(
         text_format=text_format,
         edit_mids=max_mids,
         kept_attachments=kept_attachments,
+        tg_chat_id=message.chat.id,
+        tg_message_ids=tg_message_ids,
     )
     if kept:
         message_map.link_pair(
@@ -615,6 +710,10 @@ async def on_edited_channel_post(message: TgMessage) -> None:
     tg_chat_id = message.chat.id
     max_channel_id = config.TG_TO_MAX.get(tg_chat_id)
     if max_channel_id is None:
+        return
+
+    if own_tg_edit_echo(tg_chat_id, message.message_id):
+        logger.info("Skip echo of our own TG edit %s", message.message_id)
         return
 
     # A mirrored post stays in tg_outbound after we create it. That guard is for

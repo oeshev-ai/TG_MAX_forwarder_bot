@@ -4,6 +4,7 @@ import logging
 import re
 import shutil
 import tempfile
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,15 +31,23 @@ import config
 import discovery
 import linking
 import message_map
-from bridge_guard import content_fingerprint, fp_outbound, own_max_echo, tg_outbound
+from bridge_guard import (
+    content_fingerprint,
+    fp_outbound,
+    own_max_echo,
+    tg_edit_outbound,
+    tg_outbound,
+)
 from formatting import (
     combine_html_parts,
+    html_to_plain,
     max_body_rich_text,
     split_telegram_text,
     wrap_blockquote,
 )
 from forward_queue import forward_queue
 from loader import max_bot, max_dp, tg_bot
+from media_limits import TG_PHOTO_LIMIT, TG_UPLOAD_LIMIT, telegram_upload_kind
 from retry_util import retry_async
 
 try:
@@ -50,6 +59,10 @@ logger = logging.getLogger(__name__)
 
 TG_CAPTION_LIMIT = 1024
 VIDEO_NOTE_MAX_SEC = 60
+# A 60s circle encodes well inside this. A stuck ffmpeg must not hold the queue.
+FFMPEG_TIMEOUT_SEC = 120
+# avcC / ctts live in moov, at the start (faststart) or the end. The middle is media.
+_EDGE_BYTES = 4 * 1024 * 1024
 
 
 @dataclass
@@ -84,12 +97,33 @@ def is_max_video_note(attachment, *, duration_ms: bool = False) -> bool:
     return width == height
 
 
+def _file_edges(path: Path, limit: int = _EDGE_BYTES) -> bytes:
+    """Head and tail only. moov is at one of the ends, not in the mdat middle."""
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        if size <= limit * 2:
+            return handle.read()
+        head = handle.read(limit)
+        handle.seek(size - limit)
+        return head + handle.read(limit)
+
+
 def _h264_profile(path: Path) -> int | None:
-    data = path.read_bytes()
+    data = _file_edges(path)
     index = data.find(b"avcC")
     if index < 0 or index + 6 > len(data):
         return None
     return data[index + 5]
+
+
+async def _stop_ffmpeg(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except TimeoutError:
+        logger.warning("ffmpeg kept running after kill")
 
 
 async def _playable_video_note(source: Path) -> Path:
@@ -138,12 +172,20 @@ async def _playable_video_note(source: Path) -> Path:
     except FileNotFoundError:
         logger.warning("ffmpeg is not installed; the circle may not play")
         return source
-    _, err = await proc.communicate()
+    try:
+        _, err = await asyncio.wait_for(proc.communicate(), timeout=FFMPEG_TIMEOUT_SEC)
+    except TimeoutError:
+        await _stop_ffmpeg(proc)
+        logger.warning(
+            "ffmpeg timed out after %ss; sending the original file",
+            FFMPEG_TIMEOUT_SEC,
+        )
+        return source
     if proc.returncode != 0 or not dest.exists() or dest.stat().st_size == 0:
-        tail = err.decode("utf-8", errors="replace")[-400:]
+        tail = (err or b"").decode("utf-8", errors="replace")[-400:]
         logger.warning("Circle transcode failed, sending the original file: %s", tail)
         return source
-    encoded = dest.read_bytes()
+    encoded = _file_edges(dest)
     logger.info(
         "Circle transcoded profile %s -> %s, bframes=%s, %d -> %d bytes",
         _h264_profile(source),
@@ -153,6 +195,30 @@ async def _playable_video_note(source: Path) -> Path:
         dest.stat().st_size,
     )
     return dest
+
+
+def _uploadable(piece: TgPiece) -> TgPiece | None:
+    """Drop a file Telegram will reject. A large photo becomes a document."""
+    if piece.kind == "video_note" or piece.path is None:
+        return piece
+    size = piece.path.stat().st_size
+    planned = telegram_upload_kind(piece.kind, size)
+    if planned is None:
+        logger.warning(
+            "Skip %s (%d bytes): Telegram accepts up to %d",
+            piece.kind,
+            size,
+            TG_UPLOAD_LIMIT,
+        )
+        return None
+    if planned != piece.kind:
+        logger.warning(
+            "Photo is %d bytes, above %d; sending as a document",
+            size,
+            TG_PHOTO_LIMIT,
+        )
+        return TgPiece(kind=planned, path=piece.path)
+    return piece
 
 
 def _media_path(piece: TgPiece) -> Path:
@@ -355,10 +421,25 @@ async def _send_telegram_text(
         except Exception:
             if mode is None:
                 raise
-            plain = re.sub(r"<[^>]+>", "", chunk)
+            plain = html_to_plain(chunk)
             sent = await tg_bot.send_message(chat_id=tg_channel_id, text=plain)
         ids.extend(_mark_tg_messages(tg_channel_id, sent))
     return ids
+
+
+def _telegram_caption(text: str, attachments) -> str | None:
+    share_urls: list[str] = []
+    for attachment in attachments or []:
+        if isinstance(attachment, Share):
+            payload = getattr(attachment, "payload", None)
+            url = getattr(payload, "url", None)
+            if url:
+                share_urls.append(url)
+    caption = text or None
+    if share_urls:
+        extra = "\n".join(share_urls)
+        caption = f"{caption}\n{extra}".strip() if caption else extra
+    return caption or None
 
 
 async def send_to_telegram(
@@ -369,14 +450,6 @@ async def send_to_telegram(
     parse_mode=None,
 ) -> list[int]:
     """Forward MAX content to Telegram. Returns created Telegram message ids."""
-    share_urls: list[str] = []
-    for attachment in attachments or []:
-        if isinstance(attachment, Share):
-            payload = getattr(attachment, "payload", None)
-            url = getattr(payload, "url", None)
-            if url:
-                share_urls.append(url)
-
     media: list[TgPiece] = []
     tmpdir: Path | None = None
     sent_ids: list[int] = []
@@ -386,14 +459,26 @@ async def send_to_telegram(
             item for item in media if item.kind != "location" and item.path is not None
         ]
         points = [item for item in media if item.kind == "location"]
+        skipped_upload = False
+        fitted: list[TgPiece] = []
+        for piece in files:
+            upload = _uploadable(piece)
+            if upload is None:
+                skipped_upload = True
+                continue
+            fitted.append(upload)
+        files = fitted
 
-        caption = text or None
-        if share_urls:
-            extra = "\n".join(share_urls)
-            caption = f"{caption}\n{extra}".strip() if caption else extra
+        caption = _telegram_caption(text, attachments)
 
         if not caption and not files and not points:
-            logger.warning("Empty MAX post, nothing to forward")
+            if skipped_upload:
+                logger.warning(
+                    "MAX media is above Telegram's %d byte limit; nothing else to forward",
+                    TG_UPLOAD_LIMIT,
+                )
+            else:
+                logger.warning("Empty MAX post, nothing to forward")
             return []
 
         separate_text: str | None = None
@@ -471,6 +556,14 @@ async def send_to_telegram(
                 )
             if kind == "video_note":
                 note = await _playable_video_note(path)
+                note_size = note.stat().st_size
+                if telegram_upload_kind("video", note_size) is None:
+                    logger.warning(
+                        "Skip video note (%d bytes): Telegram accepts up to %d",
+                        note_size,
+                        TG_UPLOAD_LIMIT,
+                    )
+                    return None
                 file = FSInputFile(note)
                 try:
                     if note == path:
@@ -556,14 +649,19 @@ async def send_to_telegram(
                 base_delay=1.0,
                 label=f"TG {piece.kind} {tg_channel_id}",
             )
-            sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
-            delivered = (
-                "video"
-                if getattr(sent, "video", None)
-                and not getattr(sent, "video_note", None)
-                else piece.kind
-            )
-            logger.info("Forwarded %s to Telegram %s", delivered, tg_channel_id)
+            if sent is None:
+                logger.warning(
+                    "Did not upload %s to Telegram %s", piece.kind, tg_channel_id
+                )
+            else:
+                sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
+                delivered = (
+                    "video"
+                    if getattr(sent, "video", None)
+                    and not getattr(sent, "video_note", None)
+                    else piece.kind
+                )
+                logger.info("Forwarded %s to Telegram %s", delivered, tg_channel_id)
         else:
             kinds = {item.kind for item in files}
             if kinds <= {"photo", "video"}:
@@ -666,7 +764,8 @@ async def send_to_telegram(
                         base_delay=1.0,
                         label=f"TG mixed {piece.kind}",
                     )
-                    sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
+                    if sent is not None:
+                        sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
 
         await _send_points()
 
@@ -857,6 +956,387 @@ def _extract_max_content(message) -> tuple[str | None, str, list, object | None]
     return mid, text, attachments, parse_mode
 
 
+async def _compose_max_parts(mids: list[str], current) -> tuple[str, list, object | None] | None:
+    """Join every part of one MAX post. None when a sibling cannot be loaded."""
+    current_mid = getattr(getattr(current, "body", None), "mid", None)
+    texts: list[str] = []
+    attachments: list = []
+    parse_mode = None
+    for index, part_mid in enumerate(mids):
+        if part_mid == current_mid:
+            part = current
+        else:
+            try:
+                part = await max_bot.get_message(part_mid)
+            except Exception as exc:
+                logger.warning("Could not load MAX part %s: %s", part_mid, exc)
+                return None
+            if part is None:
+                logger.warning("MAX part %s is missing", part_mid)
+                return None
+        _part_mid, text, part_attachments, part_mode = _extract_max_content(part)
+        if (index == 0 or not attachments) and part_attachments:
+            attachments = part_attachments
+        texts.append(text)
+        if part_mode is not None:
+            parse_mode = part_mode
+    return "".join(texts), attachments, parse_mode
+
+
+def _tg_not_modified(exc: BaseException) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
+def _input_media(kind: str, path: Path, caption: str | None, kwargs: dict):
+    file = FSInputFile(path)
+    if kind == "photo":
+        return InputMediaPhoto(media=file, caption=caption, **kwargs)
+    if kind == "video":
+        return InputMediaVideo(media=file, caption=caption, **kwargs)
+    if kind == "audio":
+        return InputMediaAudio(media=file, caption=caption, **kwargs)
+    if kind == "document":
+        return InputMediaDocument(media=file, caption=caption, **kwargs)
+    return None
+
+
+async def _guarded_tg_edit(tg_channel_id: int, message_id: int, call, *, label: str):
+    """Edit one Telegram message. None means applied; BadRequest means refused."""
+    key = f"{tg_channel_id}:{message_id}"
+    tg_edit_outbound.mark(key)
+
+    async def _attempt():
+        try:
+            await call()
+        except TelegramBadRequest as exc:
+            return exc
+        return None
+
+    try:
+        result = await retry_async(_attempt, attempts=3, base_delay=1.0, label=label)
+    except BaseException:
+        tg_edit_outbound.discard(key)
+        raise
+    if isinstance(result, TelegramBadRequest):
+        tg_edit_outbound.discard(key)
+        if _tg_not_modified(result):
+            return None
+        return result
+    return None
+
+
+async def _edit_text_message(
+    tg_channel_id: int,
+    message_id: int,
+    chunk: str,
+    mode,
+):
+    async def call() -> None:
+        kwargs = {}
+        if mode is not None:
+            kwargs["parse_mode"] = mode
+        try:
+            await tg_bot.edit_message_text(
+                chat_id=tg_channel_id,
+                message_id=message_id,
+                text=chunk,
+                **kwargs,
+            )
+        except TelegramBadRequest as exc:
+            if mode is not None and "can't parse" in str(exc).lower():
+                plain = html_to_plain(chunk)
+                await tg_bot.edit_message_text(
+                    chat_id=tg_channel_id,
+                    message_id=message_id,
+                    text=plain,
+                )
+                return
+            raise
+
+    return await _guarded_tg_edit(
+        tg_channel_id,
+        message_id,
+        call,
+        label=f"TG edit text {message_id}",
+    )
+
+
+async def _edit_media_message(
+    tg_channel_id: int,
+    message_id: int,
+    kind: str,
+    path: Path,
+    caption: str | None,
+    parse_mode,
+):
+    async def call() -> None:
+        kwargs = {}
+        if caption and parse_mode is not None:
+            kwargs["parse_mode"] = parse_mode
+        media = _input_media(kind, path, caption, kwargs)
+        if media is None:
+            raise RuntimeError(f"unsupported media kind {kind}")
+        try:
+            await tg_bot.edit_message_media(
+                chat_id=tg_channel_id,
+                message_id=message_id,
+                media=media,
+            )
+        except TelegramBadRequest as exc:
+            if caption and parse_mode is not None and "can't parse" in str(exc).lower():
+                plain = html_to_plain(caption)
+                fallback = _input_media(kind, path, plain, {})
+                await tg_bot.edit_message_media(
+                    chat_id=tg_channel_id,
+                    message_id=message_id,
+                    media=fallback,
+                )
+                return
+            raise
+
+    return await _guarded_tg_edit(
+        tg_channel_id,
+        message_id,
+        call,
+        label=f"TG edit media {message_id}",
+    )
+
+
+async def _run_edits(jobs: list[Callable[[], Awaitable[object]]]) -> str:
+    for completed, job in enumerate(jobs):
+        try:
+            refused = await job()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("TG in-place edit stopped: %s", exc)
+            return "partial" if completed else "replace"
+        if isinstance(refused, TelegramBadRequest):
+            logger.info("TG in-place edit refused (%s)", refused)
+            return "partial" if completed else "replace"
+    return "edited"
+
+
+async def _edit_tg_in_place(
+    tg_channel_id: int,
+    old_ids: list[int],
+    text: str,
+    attachments,
+    parse_mode,
+) -> str:
+    """Update the existing Telegram messages. Never deletes them.
+
+    Returns ``edited`` when every message was updated, ``partial`` when some
+    were, and ``replace`` when nothing changed and a new copy is still safe.
+    """
+    if not old_ids:
+        return "replace"
+
+    tmpdir: Path | None = None
+    try:
+        media, tmpdir = await _download_max_attachments(attachments)
+        files = [
+            item for item in media if item.kind != "location" and item.path is not None
+        ]
+        points = [item for item in media if item.kind == "location"]
+        caption = _telegram_caption(text, attachments)
+
+        if points or any(item.kind == "video_note" for item in files):
+            return "replace"
+        if files and caption and len(caption) > TG_CAPTION_LIMIT:
+            return "replace"
+        for piece in files:
+            size = _media_path(piece).stat().st_size
+            planned = telegram_upload_kind(piece.kind, size)
+            if planned != piece.kind:
+                logger.warning(
+                    "TG in-place edit skipped for %s of %d bytes (upload as %s)",
+                    piece.kind,
+                    size,
+                    planned or "nothing",
+                )
+                return "replace"
+
+        jobs: list[Callable[[], Awaitable[object]]] = []
+        if not files:
+            chunks = (
+                split_telegram_text(caption, parse_mode, limit=4096) if caption else []
+            )
+            if len(chunks) != len(old_ids):
+                return "replace"
+            for message_id, (chunk, mode) in zip(old_ids, chunks):
+
+                async def _edit_chunk(
+                    message_id: int = message_id,
+                    chunk: str = chunk,
+                    mode: ParseMode | None = mode,
+                ) -> object:
+                    return await _edit_text_message(
+                        tg_channel_id, message_id, chunk, mode
+                    )
+
+                jobs.append(_edit_chunk)
+        elif len(files) != len(old_ids):
+            return "replace"
+        else:
+            for index, (message_id, piece) in enumerate(zip(old_ids, files)):
+                item_caption = caption if index == 0 else None
+                kind = piece.kind
+                path = _media_path(piece)
+
+                async def _edit_piece(
+                    message_id: int = message_id,
+                    kind: str = kind,
+                    path: Path = path,
+                    item_caption: str | None = item_caption,
+                ) -> object:
+                    return await _edit_media_message(
+                        tg_channel_id,
+                        message_id,
+                        kind,
+                        path,
+                        item_caption,
+                        parse_mode,
+                    )
+
+                jobs.append(_edit_piece)
+        if not jobs:
+            return "replace"
+        return await _run_edits(jobs)
+    finally:
+        if tmpdir and tmpdir.exists():
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+async def _delete_tg_messages(tg_channel_id: int, message_ids: list[int]) -> None:
+    for tg_message_id in message_ids:
+        try:
+
+            async def _drop_old(message_id: int = tg_message_id) -> None:
+                await tg_bot.delete_message(
+                    chat_id=tg_channel_id,
+                    message_id=message_id,
+                )
+
+            await retry_async(
+                _drop_old,
+                attempts=3,
+                base_delay=0.5,
+                label=f"TG delete {tg_message_id}",
+            )
+            tg_outbound.mark(f"{tg_channel_id}:{tg_message_id}")
+        except Exception as exc:
+            logger.warning(
+                "Failed to delete old TG message %s: %s",
+                tg_message_id,
+                exc,
+            )
+
+
+async def _apply_max_edit_to_tg(
+    max_channel_id: int,
+    tg_channel_id: int,
+    mid: str,
+    text: str,
+    attachments,
+    parse_mode,
+    max_mids: list[str] | None = None,
+) -> None:
+    """Publish a MAX edit without dropping the Telegram post if delivery fails.
+
+    The previous mapping stays until a new copy is actually in the channel.
+    Matching messages are edited in place so views and reactions survive.
+    """
+    prev = message_map.get_tg_for_max(max_channel_id, mid)
+    old_ids = [int(item) for item in ((prev or {}).get("tg_message_ids") or [])]
+
+    outcome = "replace"
+    if old_ids:
+        try:
+            outcome = await _edit_tg_in_place(
+                tg_channel_id,
+                old_ids,
+                text,
+                attachments,
+                parse_mode,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "In-place TG edit failed before any change, sending a new copy: %s",
+                exc,
+            )
+            outcome = "replace"
+    if outcome == "edited":
+        logger.info(
+            "Edited %d TG message(s) in place for MAX %s",
+            len(old_ids),
+            mid,
+        )
+        return
+    if outcome == "partial":
+        logger.error(
+            "TG edit of MAX %s applied only in part; previous messages %s kept",
+            mid,
+            old_ids,
+        )
+        return
+
+    try:
+        tg_ids = await send_to_telegram(
+            tg_channel_id,
+            text,
+            attachments,
+            parse_mode=parse_mode,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.error(
+            "MAX edit %s was not delivered to TG; previous post %s kept: %s",
+            mid,
+            old_ids,
+            exc,
+        )
+        return
+
+    if not tg_ids:
+        logger.warning(
+            "MAX edit %s produced no TG messages; previous post %s kept",
+            mid,
+            old_ids,
+        )
+        return
+
+    message_map.link_pair(
+        tg_chat_id=tg_channel_id,
+        tg_message_ids=tg_ids,
+        max_chat_id=max_channel_id,
+        max_mids=list(max_mids or [mid]),
+    )
+    stored = message_map.get_tg_for_max(max_channel_id, mid) or {}
+    stored_ids = [int(item) for item in (stored.get("tg_message_ids") or [])]
+    if stored_ids != [int(item) for item in tg_ids]:
+        logger.error(
+            "New TG messages %s are not in the map; leaving previous %s",
+            tg_ids,
+            old_ids,
+        )
+        return
+
+    stale = [message_id for message_id in old_ids if message_id not in stored_ids]
+    for message_id in stale:
+        message_map.unlink_by_tg(tg_channel_id, message_id)
+    logger.info(
+        "MAX edit %s delivered as TG %s; removing previous %s",
+        mid,
+        tg_ids,
+        stale,
+    )
+    await _delete_tg_messages(tg_channel_id, stale)
+
+
 async def _forward_max_post(
     max_channel_id: int,
     tg_channel_id: int,
@@ -889,12 +1369,30 @@ async def _forward_max_post(
 
     if replace_existing and mid:
         grouped = message_map.get_tg_for_max(max_channel_id, mid)
-        part_count = len(message_map.max_mids_of(grouped))
-        if part_count > 1:
+        part_mids = message_map.max_mids_of(grouped)
+        if len(part_mids) > 1:
+            composed = await _compose_max_parts(part_mids, message)
+            if composed is None:
+                logger.warning(
+                    "Skip edit of MAX %s; a sibling part could not be loaded",
+                    mid,
+                )
+                return
+            text, attachments, parse_mode = composed
             logger.info(
-                "Skip edit of one part of a %d-part MAX post mid=%s",
-                part_count,
+                "Editing %d-part MAX post mid=%s as one Telegram post (%d chars)",
+                len(part_mids),
                 mid,
+                len(text),
+            )
+            await _apply_max_edit_to_tg(
+                max_channel_id,
+                tg_channel_id,
+                mid,
+                text,
+                attachments,
+                parse_mode,
+                max_mids=part_mids,
             )
             return
 
@@ -910,30 +1408,15 @@ async def _forward_max_post(
         return
 
     if replace_existing and mid:
-        prev = message_map.unlink_by_max(max_channel_id, mid)
-        if prev:
-            for tg_message_id in prev.get("tg_message_ids") or []:
-                try:
-
-                    async def _drop_old(message_id: int = tg_message_id) -> None:
-                        await tg_bot.delete_message(
-                            chat_id=tg_channel_id,
-                            message_id=message_id,
-                        )
-
-                    await retry_async(
-                        _drop_old,
-                        attempts=3,
-                        base_delay=0.5,
-                        label=f"TG delete {tg_message_id}",
-                    )
-                    tg_outbound.mark(f"{tg_channel_id}:{tg_message_id}")
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to delete old TG message %s: %s",
-                        tg_message_id,
-                        exc,
-                    )
+        await _apply_max_edit_to_tg(
+            max_channel_id,
+            tg_channel_id,
+            mid,
+            text,
+            attachments,
+            parse_mode,
+        )
+        return
 
     tg_ids = await send_to_telegram(
         tg_channel_id,

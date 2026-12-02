@@ -25,16 +25,23 @@ def _empty_store() -> dict[str, Any]:
     return {"telegram": {}, "max": {}}
 
 
-def load_store() -> dict[str, Any]:
+def load_store() -> dict[str, Any] | None:
+    """Return the discovery store, or None when the file must not be overwritten."""
     if not STORE_PATH.exists():
         return _empty_store()
     try:
         data = json.loads(STORE_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Failed to read %s: %s", STORE_PATH, exc)
-        return _empty_store()
+        logger.error("Failed to read %s: %s", STORE_PATH, exc)
+        return None
+    if not isinstance(data, dict):
+        logger.error("%s is not an object; leaving it untouched", STORE_PATH)
+        return None
     data.setdefault("telegram", {})
     data.setdefault("max", {})
+    if not isinstance(data["telegram"], dict) or not isinstance(data["max"], dict):
+        logger.error("%s has an invalid shape; leaving it untouched", STORE_PATH)
+        return None
     return data
 
 
@@ -66,7 +73,12 @@ def register_telegram_channel(
 ) -> dict[str, Any]:
     store = load_store()
     key = str(chat_id)
-    prev = store.get("telegram", {}).get(key, {})
+    current = {}
+    if store is not None:
+        found = store.get("telegram", {}).get(key, {})
+        if isinstance(found, dict):
+            current = found
+    prev = current
     entry = {
         "id": chat_id,
         "title": title or prev.get("title"),
@@ -77,6 +89,12 @@ def register_telegram_channel(
         "updated_at": _now(),
         "paired": chat_id in config.TG_CHANNEL_IDS,
     }
+    if store is None:
+        logger.error(
+            "Skip saving Telegram channel %s; discovery store is unreadable",
+            chat_id,
+        )
+        return entry
     store["telegram"][key] = entry
     save_store(store)
     return entry
@@ -91,7 +109,12 @@ def register_max_channel(
 ) -> dict[str, Any]:
     store = load_store()
     key = str(chat_id)
-    prev = store.get("max", {}).get(key, {})
+    current = {}
+    if store is not None:
+        found = store.get("max", {}).get(key, {})
+        if isinstance(found, dict):
+            current = found
+    prev = current
     entry = {
         "id": chat_id,
         "title": title or prev.get("title"),
@@ -101,13 +124,18 @@ def register_max_channel(
         "updated_at": _now(),
         "paired": chat_id in config.MAX_CHANNEL_IDS,
     }
+    if store is None:
+        logger.error(
+            "Skip saving MAX channel %s; discovery store is unreadable", chat_id
+        )
+        return entry
     store["max"][key] = entry
     save_store(store)
     return entry
 
 
 def is_linkable(entry: dict[str, Any] | None, platform: str) -> bool:
-    if not entry:
+    if not isinstance(entry, dict):
         return False
     if platform in {"tg", "telegram"}:
         return entry.get("status") in {"administrator", "creator"}
@@ -116,12 +144,16 @@ def is_linkable(entry: dict[str, Any] | None, platform: str) -> bool:
 
 def get_channel(platform: str, chat_id: int) -> dict[str, Any] | None:
     store = load_store()
+    if store is None:
+        return None
     entry = store[_bucket(platform)].get(str(chat_id))
-    return dict(entry) if entry else None
+    return dict(entry) if isinstance(entry, dict) else None
 
 
 def list_linkable(platform: str) -> list[dict[str, Any]]:
     store = load_store()
+    if store is None:
+        return []
     key = "tg" if platform in {"tg", "telegram"} else "max"
     return [
         dict(entry)
@@ -132,6 +164,8 @@ def list_linkable(platform: str) -> list[dict[str, Any]]:
 
 def set_paired(platform: str, chat_id: int, paired: bool) -> None:
     store = load_store()
+    if store is None:
+        return
     entry = store[_bucket(platform)].get(str(chat_id))
     if not entry or entry.get("paired") == paired:
         return
@@ -142,6 +176,8 @@ def set_paired(platform: str, chat_id: int, paired: bool) -> None:
 
 def sync_paired_flags() -> None:
     store = load_store()
+    if store is None:
+        return
     changed = False
     for bucket, ids in (
         ("telegram", config.TG_CHANNEL_IDS),
@@ -159,6 +195,8 @@ def sync_paired_flags() -> None:
 
 def mark_telegram_removed(chat_id: int) -> None:
     store = load_store()
+    if store is None:
+        return
     key = str(chat_id)
     entry = store["telegram"].get(key)
     if not entry:
@@ -171,6 +209,8 @@ def mark_telegram_removed(chat_id: int) -> None:
 
 def mark_max_removed(chat_id: int) -> None:
     store = load_store()
+    if store is None:
+        return
     key = str(chat_id)
     entry = store["max"].get(key)
     if not entry:
@@ -183,6 +223,9 @@ def mark_max_removed(chat_id: int) -> None:
 
 def log_discovery_summary() -> None:
     store = load_store()
+    if store is None:
+        logger.error("Channel discovery skipped; store is unreadable")
+        return
     tg_active = [
         e
         for e in store["telegram"].values()
