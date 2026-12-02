@@ -71,7 +71,7 @@ def _dialog_chat_id(event: MessageCreated) -> int | None:
 
 
 def _is_code_text(text: str | None) -> bool:
-    return bool(text) and claims.looks_like_code(text)
+    return text is not None and claims.looks_like_code(text)
 
 
 @max_dp.bot_started()
@@ -105,7 +105,9 @@ async def on_link(event: MessageCreated) -> None:
     user_id = _sender_id(event)
     if user_id is None:
         return
-    await send_screen(_dialog_chat_id(event), user_id, await linking.menu("max", user_id))
+    await send_screen(
+        _dialog_chat_id(event), user_id, await linking.menu("max", user_id)
+    )
 
 
 @max_dp.message_created(Command("channels"), _DIALOG)

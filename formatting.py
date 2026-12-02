@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 _FORMAT_TAG_RE = re.compile(
     r"<(blockquote|b|strong|i|em|u|ins|s|strike|del|code|pre|a|h1|mark)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -100,63 +100,182 @@ def combine_html_parts(*parts: str) -> str:
     return "\n".join(part for part in parts if part and part.strip())
 
 
+_HTML_TAGS = {
+    "a",
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "ins",
+    "s",
+    "strike",
+    "del",
+    "code",
+    "pre",
+    "blockquote",
+    "h1",
+    "mark",
+}
+_TAG_RE = re.compile(r"<(/?)([a-zA-Z][a-zA-Z0-9]*)\b([^>]*)>")
+
+
+def _tag_stack(fragment: str) -> list[tuple[str, str]]:
+    stack: list[tuple[str, str]] = []
+    for match in _TAG_RE.finditer(fragment):
+        name = match.group(2).lower()
+        if name not in _HTML_TAGS:
+            continue
+        if match.group(1):
+            for index in range(len(stack) - 1, -1, -1):
+                if stack[index][0] == name:
+                    stack.pop(index)
+                    break
+            continue
+        stack.append((name, match.group(0)))
+    return stack
+
+
+def _safe_cut(text: str, limit: int) -> int:
+    if limit <= 0 or not text:
+        return 0
+    if len(text) <= limit:
+        return len(text)
+    cut = text.rfind("\n", 0, limit)
+    if cut < limit // 2:
+        space = text.rfind(" ", 0, limit)
+        cut = space if space >= limit // 2 else limit
+    last_open = text.rfind("<", 0, cut)
+    last_close = text.rfind(">", 0, cut)
+    if last_open > last_close:
+        cut = last_open
+    return max(0, cut)
+
+
+def _split_html(text: str, limit: int) -> list[str] | None:
+    """Split HTML without leaving a tag open across parts. None if that is impossible."""
+    remaining = text.strip()
+    prefix = ""
+    chunks: list[str] = []
+    for _ in range(10000):
+        if not remaining:
+            break
+        if len(prefix) + len(remaining) <= limit:
+            chunks.append((prefix + remaining).strip())
+            break
+        budget = limit - len(prefix)
+        cut = _safe_cut(remaining, budget)
+        fitted = False
+        while cut > 0:
+            piece = remaining[:cut].rstrip()
+            if not piece.strip():
+                cut = _safe_cut(remaining, cut - 1)
+                continue
+            stack = _tag_stack(prefix + piece)
+            closers = "".join(f"</{name}>" for name, _raw in reversed(stack))
+            if len(prefix) + len(piece) + len(closers) <= limit:
+                chunks.append(prefix + piece + closers)
+                prefix = "".join(raw for _name, raw in stack)
+                remaining = remaining[cut:].lstrip()
+                fitted = True
+                break
+            cut = _safe_cut(remaining, cut - 1)
+        if not fitted:
+            return None
+    else:
+        return None
+    if not chunks or any(len(chunk) > limit for chunk in chunks):
+        return None
+    return chunks
+
+
+def _plain_chunks(text: str, limit: int) -> list[str]:
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        if len(remaining) <= limit:
+            piece = remaining.strip()
+            if piece:
+                chunks.append(piece)
+            break
+        cut = remaining.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = remaining.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        piece = remaining[:cut].strip()
+        if piece:
+            chunks.append(piece)
+        remaining = remaining[cut:].lstrip()
+    return chunks
+
+
 def split_telegram_text(
     text: str,
     parse_mode: ParseMode | None,
     *,
     limit: int = 4096,
 ) -> list[tuple[str, ParseMode | None]]:
-    """
-    Split text for Telegram message limit.
-
-    If HTML would be cut mid-tag, fall back to plain text for safe chunking.
-    """
+    """Split text for the Telegram message limit, keeping HTML tags closed in each part."""
     if not text:
         return []
     if len(text) <= limit:
         return [(text, parse_mode)]
-
-    working = text
-    mode = parse_mode
-    if mode is not None:
-        # Avoid broken HTML across chunks.
-        working = html.unescape(re.sub(r"<[^>]+>", "", text))
-        mode = None
+    if parse_mode is not None:
+        html_chunks = _split_html(text, limit)
+        if html_chunks:
+            return [(chunk, parse_mode) for chunk in html_chunks]
         logger.info(
-            "Text exceeds %d chars with HTML; splitting as plain text (%d chars)",
+            "Text exceeds %d chars and HTML could not be split; sending plain text",
             limit,
-            len(working),
         )
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        return [(chunk, None) for chunk in _plain_chunks(plain, limit)]
+    return [(chunk, None) for chunk in _plain_chunks(text, limit)]
 
-    chunks: list[tuple[str, ParseMode | None]] = []
-    remaining = working
-    while remaining:
-        if len(remaining) <= limit:
-            chunks.append((remaining, mode))
-            break
-        cut = remaining.rfind("\n", 0, limit)
-        if cut < limit // 2:
-            cut = limit
-        chunks.append((remaining[:cut].rstrip(), mode))
-        remaining = remaining[cut:].lstrip("\n")
-    return chunks
+
+def split_max_text(
+    text: str, *, is_html: bool, limit: int = 3999
+) -> list[tuple[str, bool]]:
+    """Split text so every piece is strictly under the MAX 4000-character limit.
+
+    Returns (chunk, keep_html). Open tags are closed at the end of a part and
+    reopened in the next one. Plain text is the fallback when a tag cannot be cut.
+    """
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [(text, is_html)]
+    if is_html:
+        html_chunks = _split_html(text, limit)
+        if html_chunks:
+            return [(chunk, True) for chunk in html_chunks]
+        logger.info(
+            "MAX text exceeds %d chars and HTML could not be split; sending plain text",
+            limit,
+        )
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        return [(chunk, False) for chunk in _plain_chunks(plain, limit)]
+    return [(chunk, False) for chunk in _plain_chunks(text, limit)]
 
 
 def adapt_html_tg_to_max(rich: str) -> str:
     """Map Telegram HTML tags to what MAX accepts."""
     rich = rich.replace("<u>", "<ins>").replace("</u>", "</ins>")
-    rich = re.sub(r"<blockquote\s+expandable\s*>", "<blockquote>", rich, flags=re.I)
+    rich = re.sub(
+        r"<blockquote\s+expandable\s*>", "<blockquote>", rich, flags=re.IGNORECASE
+    )
     rich = re.sub(
         r'<span\s+class="tg-spoiler">(.*?)</span>',
         r"\1",
         rich,
-        flags=re.I | re.S,
+        flags=re.IGNORECASE | re.DOTALL,
     )
-    rich = re.sub(r"</?tg-spoiler>", "", rich, flags=re.I)
-    rich = re.sub(r"<pre>\s*<code[^>]*>", "<code>", rich, flags=re.I)
-    rich = re.sub(r"</code>\s*</pre>", "</code>", rich, flags=re.I)
-    rich = re.sub(r"</?pre>", "", rich, flags=re.I)
-    rich = re.sub(r"<tg-emoji[^>]*>|</tg-emoji>", "", rich, flags=re.I)
+    rich = re.sub(r"</?tg-spoiler>", "", rich, flags=re.IGNORECASE)
+    rich = re.sub(r"<pre>\s*<code[^>]*>", "<code>", rich, flags=re.IGNORECASE)
+    rich = re.sub(r"</code>\s*</pre>", "</code>", rich, flags=re.IGNORECASE)
+    rich = re.sub(r"</?pre>", "", rich, flags=re.IGNORECASE)
+    rich = re.sub(r"<tg-emoji[^>]*>|</tg-emoji>", "", rich, flags=re.IGNORECASE)
     return rich
 
 
@@ -164,11 +283,11 @@ def adapt_html_max_to_tg(rich: str) -> str:
     """Map MAX HTML tags to Telegram Bot API HTML."""
     rich = rich.replace("<ins>", "<u>").replace("</ins>", "</u>")
     rich = rich.replace("<h1>", "<b>").replace("</h1>", "</b>")
-    rich = re.sub(r"</?mark>", "", rich, flags=re.I)
+    rich = re.sub(r"</?mark>", "", rich, flags=re.IGNORECASE)
     rich = re.sub(
         r'href="max://user/(\d+)"',
         r'href="tg://user?id=\1"',
         rich,
-        flags=re.I,
+        flags=re.IGNORECASE,
     )
     return rich

@@ -1,5 +1,7 @@
-from maxapi import Bot as MaxBot, Dispatcher as MaxDispatcher
-from aiogram import Bot as TgBot, Dispatcher as TgDispatcher
+from aiogram import Bot as TgBot
+from aiogram import Dispatcher as TgDispatcher
+from maxapi import Bot as MaxBot
+from maxapi import Dispatcher as MaxDispatcher
 
 import config
 

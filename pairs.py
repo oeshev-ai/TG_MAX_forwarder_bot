@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ class PairError(Exception):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def list_pairs() -> list[dict[str, Any]]:
@@ -48,6 +48,12 @@ def load() -> None:
     """Read the file, merge env seeds, and fill the live maps."""
     global _pairs
     loaded = _read()
+    if loaded is None:
+        logger.error(
+            "Channel pairs file %s is unreadable; leaving it untouched and keeping the current map",
+            STORE_PATH,
+        )
+        return
     cleaned: list[dict[str, Any]] = []
     seen_tg: set[int] = set()
     seen_max: set[int] = set()
@@ -221,16 +227,27 @@ def _reindex() -> None:
         config.MAX_CHANNEL_IDS.add(item["max_id"])
 
 
-def _read() -> list[Any]:
+def _read() -> list[Any] | None:
+    """Return pairs, or None when the file exists but must not be overwritten."""
     if not STORE_PATH.exists():
         return []
     try:
         data = json.loads(STORE_PATH.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        logger.warning("Failed to read %s: %s", STORE_PATH, exc)
-        return []
-    raw = data.get("pairs", []) if isinstance(data, dict) else []
-    return raw if isinstance(raw, list) else []
+        logger.error("Failed to read %s: %s", STORE_PATH, exc)
+        return None
+    if not isinstance(data, dict):
+        logger.error(
+            "Channel pairs file %s is not an object; leaving it untouched", STORE_PATH
+        )
+        return None
+    raw = data.get("pairs", [])
+    if not isinstance(raw, list):
+        logger.error(
+            "Channel pairs file %s has no pairs list; leaving it untouched", STORE_PATH
+        )
+        return None
+    return raw
 
 
 def _write(items: list[dict[str, Any]]) -> None:

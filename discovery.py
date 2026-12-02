@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ STORE_PATH = DATA_DIR / "discovered_channels.json"
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _empty_store() -> dict[str, Any]:
@@ -123,7 +123,11 @@ def get_channel(platform: str, chat_id: int) -> dict[str, Any] | None:
 def list_linkable(platform: str) -> list[dict[str, Any]]:
     store = load_store()
     key = "tg" if platform in {"tg", "telegram"} else "max"
-    return [dict(entry) for entry in store[_bucket(platform)].values() if is_linkable(entry, key)]
+    return [
+        dict(entry)
+        for entry in store[_bucket(platform)].values()
+        if is_linkable(entry, key)
+    ]
 
 
 def set_paired(platform: str, chat_id: int, paired: bool) -> None:
@@ -185,9 +189,7 @@ def log_discovery_summary() -> None:
         if e.get("status") not in {"removed", "left", "kicked"}
     ]
     max_active = [
-        e
-        for e in store["max"].values()
-        if e.get("status") not in {"removed", "left"}
+        e for e in store["max"].values() if e.get("status") not in {"removed", "left"}
     ]
 
     unpaired_tg = [e for e in tg_active if e["id"] not in config.TG_CHANNEL_IDS]
@@ -195,15 +197,16 @@ def log_discovery_summary() -> None:
 
     if not unpaired_tg and not unpaired_max:
         logger.info(
-            "Channel discovery: no unpaired channels "
-            "(store=%s, tg=%d, max=%d)",
+            "Channel discovery: no unpaired channels (store=%s, tg=%d, max=%d)",
             STORE_PATH,
             len(tg_active),
             len(max_active),
         )
         return
 
-    logger.info("Unpaired discovered channels (link them in a private chat with the bot):")
+    logger.info(
+        "Unpaired discovered channels (link them in a private chat with the bot):"
+    )
     for entry in unpaired_tg:
         title = entry.get("title") or "?"
         username = entry.get("username")

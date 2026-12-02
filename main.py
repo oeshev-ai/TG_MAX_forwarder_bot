@@ -6,13 +6,16 @@ import sys
 import config
 import discovery
 import linking
+import max_compat
 import pairs
 from forward_queue import forward_queue
-from loader import max_dp, max_bot, tg_dp, tg_bot
-import handlers.max_handlers  # noqa: F401 — register handlers
-import handlers.tg_handlers  # noqa: F401 — register handlers
-import handlers.max_link  # noqa: F401 — register link wizard
-import handlers.tg_link  # noqa: F401 — register link wizard
+from loader import max_bot, max_dp, tg_bot, tg_dp
+
+max_compat.apply()
+import handlers.max_handlers
+import handlers.max_link
+import handlers.tg_handlers
+import handlers.tg_link
 
 logging.basicConfig(
     level=logging.INFO,
@@ -75,7 +78,7 @@ async def main() -> None:
     tg_task = asyncio.create_task(tg_dp.start_polling(tg_bot), name="tg-polling")
     stopper = asyncio.create_task(stop_event.wait(), name="stop-waiter")
 
-    done, pending = await asyncio.wait(
+    done, _pending = await asyncio.wait(
         {max_task, tg_task, stopper},
         return_when=asyncio.FIRST_COMPLETED,
     )
@@ -92,6 +95,7 @@ async def main() -> None:
         if not task.done():
             task.cancel()
     await asyncio.gather(max_task, tg_task, stopper, return_exceptions=True)
+    await handlers.tg_handlers.flush_pending_albums()
     await forward_queue.drain()
     await _close_bots()
     logger.info("Stopped")

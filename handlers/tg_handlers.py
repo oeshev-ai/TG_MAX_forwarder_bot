@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import tempfile
@@ -7,17 +8,27 @@ from pathlib import Path
 
 from aiogram import F
 from aiogram.enums import ChatType
-from aiogram.types import ChatMemberUpdated, Message as TgMessage
+from aiogram.types import ChatMemberUpdated
+from aiogram.types import Message as TgMessage
+from maxapi.enums.upload_type import UploadType
 from maxapi.types import InputMedia
+from maxapi.types.attachments.upload import AttachmentPayload, AttachmentUpload
+from pydantic import BaseModel
 
 import config
 import discovery
 import linking
 import message_map
-from bridge_guard import content_fingerprint, fp_outbound, max_outbound, tg_outbound
-from formatting import telegram_rich_text
+from bridge_guard import (
+    content_fingerprint,
+    fp_outbound,
+    max_edit_outbound,
+    max_outbound,
+    tg_outbound,
+)
+from formatting import split_max_text, telegram_rich_text
 from forward_queue import forward_queue
-from loader import tg_dp, tg_bot, max_bot
+from loader import max_bot, tg_bot, tg_dp
 from retry_util import retry_async
 
 logger = logging.getLogger(__name__)
@@ -33,6 +44,8 @@ class AlbumBuffer:
 
 
 media_groups: dict[str, AlbumBuffer] = {}
+_album_tasks: set[asyncio.Task] = set()
+_album_wakeup = asyncio.Event()
 
 
 def _album_key(tg_chat_id: int, media_group_id: str) -> str:
@@ -43,11 +56,96 @@ def _message_text(message: TgMessage) -> str:
     return message.text or message.caption or ""
 
 
+class MaxLocation(BaseModel):
+    """MAX location attachment: coordinates sit next to type, with no payload."""
+
+    type: str = "location"
+    latitude: float
+    longitude: float
+
+
+def poll_as_text(poll) -> str:
+    """Plain-text copy of a Telegram poll. An open quiz does not reveal the answer."""
+    if poll is None:
+        return ""
+    raw_type = getattr(poll, "type", "")
+    kind = str(getattr(raw_type, "value", raw_type) or "")
+    title = "Викторина" if kind == "quiz" else "Опрос"
+    question = getattr(poll, "question", "") or ""
+    options = list(getattr(poll, "options", None) or [])
+    closed = bool(getattr(poll, "is_closed", False))
+    correct = getattr(poll, "correct_option_id", None) if closed else None
+    lines = [title, question, ""]
+    for index, option in enumerate(options, start=1):
+        text = getattr(option, "text", "") or ""
+        line = f"{index}. {text}"
+        if closed:
+            voters = getattr(option, "voter_count", None)
+            if voters is not None:
+                line += f" — {voters}"
+        if correct is not None and index - 1 == correct:
+            line += " ✓"
+        lines.append(line)
+    if closed:
+        explanation = getattr(poll, "explanation", None)
+        if explanation:
+            lines.extend(["", explanation])
+    return "\n".join(lines).strip()
+
+
+def venue_as_text(venue) -> str:
+    if venue is None:
+        return ""
+    parts = [getattr(venue, "title", None), getattr(venue, "address", None)]
+    return "\n".join(part for part in parts if part)
+
+
+def telegram_coordinates(message) -> tuple[float, float] | None:
+    loc = getattr(message, "location", None)
+    venue = getattr(message, "venue", None)
+    if loc is None and venue is not None:
+        loc = getattr(venue, "location", None)
+    if loc is None:
+        return None
+    lat = getattr(loc, "latitude", None)
+    lon = getattr(loc, "longitude", None)
+    if lat is None or lon is None:
+        return None
+    return float(lat), float(lon)
+
+
+def special_plain_text(message) -> str:
+    parts: list[str] = []
+    venue = venue_as_text(getattr(message, "venue", None))
+    if venue:
+        parts.append(venue)
+    poll = poll_as_text(getattr(message, "poll", None))
+    if poll:
+        parts.append(poll)
+    return "\n\n".join(parts)
+
+
+def merge_special_text(text: str, messages, *, is_html: bool) -> str:
+    blocks: list[str] = []
+    for message in messages:
+        extra = special_plain_text(message)
+        if extra:
+            blocks.append(html.escape(extra) if is_html else extra)
+    if not blocks:
+        return text
+    block = "\n\n".join(blocks)
+    if text:
+        return f"{text}\n\n{block}"
+    return block
+
+
 def _file_suffix(message: TgMessage) -> str | None:
     if message.photo:
         return ".jpg"
-    if message.video:
-        return Path(message.video.file_name or "video.mp4").suffix or ".mp4"
+    if message.video or message.video_note:
+        source = message.video or message.video_note
+        name = getattr(source, "file_name", None) or "video.mp4"
+        return Path(name).suffix or ".mp4"
     if message.animation:
         return Path(message.animation.file_name or "animation.mp4").suffix or ".mp4"
     if message.document:
@@ -65,6 +163,8 @@ def _telegram_file_id(message: TgMessage) -> str | None:
         return message.photo[-1].file_id
     if message.video:
         return message.video.file_id
+    if message.video_note:
+        return message.video_note.file_id
     if message.animation:
         return message.animation.file_id
     if message.document:
@@ -79,14 +179,8 @@ def _telegram_file_id(message: TgMessage) -> str | None:
 def _unsupported_kind(message: TgMessage) -> str:
     if message.sticker:
         return "sticker"
-    if message.video_note:
-        return "video_note"
     if message.contact:
         return "contact"
-    if message.location or message.venue:
-        return "location"
-    if message.poll:
-        return "poll"
     return "unknown"
 
 
@@ -149,64 +243,168 @@ async def _mark_max_result(max_channel_id: int, result) -> str | None:
     return mid
 
 
+def attachment_uploads(attachments) -> list[AttachmentUpload]:
+    """Turn MAX attachments we already sent into tokens the edit API accepts.
+
+    An album edit must send every existing token back. A fresh upload of only
+    the edited frame replaces the whole album with that one file.
+    """
+    uploads: list[AttachmentUpload] = []
+    kinds = {
+        "image": UploadType.IMAGE,
+        "video": UploadType.VIDEO,
+        "audio": UploadType.AUDIO,
+        "file": UploadType.FILE,
+    }
+    for attachment in attachments or []:
+        raw = getattr(attachment, "type", "") or ""
+        kind = str(getattr(raw, "value", raw)).lower()
+        upload_type = kinds.get(kind)
+        if upload_type is None:
+            continue
+        payload = getattr(attachment, "payload", None)
+        token = getattr(payload, "token", None) or getattr(attachment, "token", None)
+        if not token:
+            continue
+        uploads.append(
+            AttachmentUpload(
+                type=upload_type, payload=AttachmentPayload(token=str(token))
+            )
+        )
+    return uploads
+
+
+async def _existing_max_uploads(mid: str) -> list[AttachmentUpload]:
+    fetched = await max_bot.get_message(mid)
+    body = getattr(fetched, "body", None)
+    return attachment_uploads(getattr(body, "attachments", None) if body else None)
+
+
 async def send_to_max(
     max_channel_id: int,
     text: str,
     messages: list[TgMessage],
     *,
     text_format=None,
-    edit_mid: str | None = None,
-) -> str | None:
-    """Download media and send/edit a MAX channel post. Returns mid."""
+    edit_mids: list[str] | None = None,
+    kept_attachments: list[AttachmentUpload] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Download media and send or edit a MAX post.
+
+    Returns ``(kept mids in order, previous mids that were not reused)``.
+    Callers delete the unused mids after the map no longer points at them.
+    """
     temp_files: list[str] = []
-    attachments: list[InputMedia] = []
+    attachments: list[InputMedia | AttachmentUpload | MaxLocation] = []
+    text = merge_special_text(text, messages, is_html=text_format is not None)
 
     try:
-        for message in messages:
-            path = await _download_attachment(message)
-            if path:
-                temp_files.append(path)
-                attachments.append(InputMedia(path))
+        if kept_attachments is not None:
+            attachments = list(kept_attachments)
+        else:
+            for message in messages:
+                point = telegram_coordinates(message)
+                if point is not None:
+                    attachments.append(
+                        MaxLocation(latitude=point[0], longitude=point[1])
+                    )
+                    logger.info(
+                        "Telegram location %s will be sent to MAX",
+                        message.message_id,
+                    )
+                poll = message.poll
+                if poll is not None:
+                    logger.info(
+                        "Telegram poll %s will be sent as text (%d options)",
+                        message.message_id,
+                        len(poll.options or []),
+                    )
+                path = await _download_attachment(message)
+                if path:
+                    temp_files.append(path)
+                    attachments.append(InputMedia(path))
+                    if message.video_note:
+                        logger.info(
+                            "Telegram video note %s will be sent as MAX video",
+                            message.message_id,
+                        )
 
-        if not text and not attachments and not edit_mid:
+        pieces = split_max_text(text, is_html=text_format is not None) if text else []
+        existing = [mid for mid in (edit_mids or []) if mid]
+        if not pieces and not attachments and not existing:
             kinds = [_unsupported_kind(m) for m in messages]
             logger.warning("Unsupported Telegram content, skip: %s", ", ".join(kinds))
-            return None
+            return [], []
 
-        send_kwargs = {
-            "text": text or None,
-            "attachments": attachments or None,
-        }
-        if text and text_format is not None:
-            send_kwargs["format"] = text_format
+        async def _deliver(
+            part: str,
+            keep_html: bool,
+            files: list[InputMedia | AttachmentUpload | MaxLocation] | None,
+            editing: str | None,
+            part_index: int,
+            part_total: int,
+        ) -> str | None:
+            send_kwargs = {
+                "text": part or None,
+                "attachments": files or None,
+            }
+            if part and keep_html and text_format is not None:
+                send_kwargs["format"] = text_format
 
-        async def _do_send():
-            if edit_mid:
-                return await max_bot.edit_message(message_id=edit_mid, **send_kwargs)
-            return await max_bot.send_message(chat_id=max_channel_id, **send_kwargs)
+            async def _do_send():
+                if editing:
+                    return await max_bot.edit_message(message_id=editing, **send_kwargs)
+                return await max_bot.send_message(chat_id=max_channel_id, **send_kwargs)
 
-        result = await retry_async(
-            _do_send,
-            attempts=3,
-            base_delay=1.0,
-            label=f"MAX {'edit' if edit_mid else 'send'} {max_channel_id}",
-        )
+            edit_key = f"{max_channel_id}:{editing}" if editing else None
+            if edit_key:
+                # Mark before the request: the edit update can arrive while it is in flight.
+                max_edit_outbound.mark(edit_key)
+            try:
+                result = await retry_async(
+                    _do_send,
+                    attempts=3,
+                    base_delay=1.0,
+                    label=f"MAX {'edit' if editing else 'send'} {max_channel_id}",
+                )
+            except Exception:
+                if edit_key:
+                    max_edit_outbound.discard(edit_key)
+                raise
 
-        if edit_mid:
-            max_outbound.mark(f"{max_channel_id}:{edit_mid}")
-            logger.info("Edited MAX message %s", edit_mid)
-            return edit_mid
+            if editing:
+                logger.info("Edited MAX message %s", editing)
+                return editing
 
-        mid = await _mark_max_result(max_channel_id, result)
-        logger.info(
-            "Forwarded TG → MAX %s (text=%s, html=%s, attachments=%d, mid=%s)",
-            max_channel_id,
-            bool(text),
-            text_format is not None,
-            len(attachments),
-            mid,
-        )
-        return mid
+            mid = await _mark_max_result(max_channel_id, result)
+            logger.info(
+                "Forwarded TG → MAX %s part %s/%s tg=%s (chars=%d, html=%s, attachments=%d, mid=%s)",
+                max_channel_id,
+                part_index,
+                part_total,
+                [m.message_id for m in messages],
+                len(part),
+                keep_html,
+                len(files or []),
+                mid,
+            )
+            return mid
+
+        if not pieces:
+            editing = existing[0] if existing else None
+            mid = await _deliver("", False, attachments, editing, 1, 1)
+            single = [mid] if mid else []
+            return single, existing[1:]
+
+        total = len(pieces)
+        kept: list[str] = []
+        for index, (part_text, part_html) in enumerate(pieces, start=1):
+            editing = existing[index - 1] if index - 1 < len(existing) else None
+            files = attachments if index == 1 else None
+            mid = await _deliver(part_text, part_html, files, editing, index, total)
+            if mid:
+                kept.append(mid)
+        return kept, existing[len(pieces) :]
     finally:
         for path in temp_files:
             if os.path.exists(path):
@@ -236,18 +434,18 @@ async def _flush_album(album_key: str, version: int) -> None:
     tg_chat_id = messages[0].chat.id
 
     async def _send_album() -> None:
-        mid = await send_to_max(
+        mids, _dropped = await send_to_max(
             max_channel_id,
             text,
             messages,
             text_format=text_format,
         )
-        if mid:
+        if mids:
             message_map.link_pair(
                 tg_chat_id=tg_chat_id,
                 tg_message_ids=[m.message_id for m in messages],
                 max_chat_id=max_channel_id,
-                max_mid=mid,
+                max_mids=mids,
             )
         logger.info(
             "Forwarded media group %s (%d items) to MAX %s",
@@ -256,42 +454,121 @@ async def _flush_album(album_key: str, version: int) -> None:
             max_channel_id,
         )
 
-    forward_queue.submit(_send_album(), name=f"tg-album-{album_key}")
+    forward_queue.submit(
+        _send_album(),
+        name=f"tg-album-{album_key}",
+        order_key=f"tg2max:{max_channel_id}",
+    )
+
+
+def _schedule_album(album_key: str, version: int) -> None:
+    task = asyncio.create_task(
+        _album_debounce(album_key, version),
+        name=f"album-{album_key}-{version}",
+    )
+    _album_tasks.add(task)
+    task.add_done_callback(_album_tasks.discard)
 
 
 async def _album_debounce(album_key: str, version: int) -> None:
-    await asyncio.sleep(ALBUM_DEBOUNCE_SEC)
+    try:
+        await asyncio.wait_for(_album_wakeup.wait(), timeout=ALBUM_DEBOUNCE_SEC)
+    except TimeoutError:
+        pass
     await _flush_album(album_key, version)
+
+
+async def flush_pending_albums() -> None:
+    """Send albums collected during the debounce window before the process stops."""
+    pending = [task for task in _album_tasks if not task.done()]
+    if not pending:
+        return
+    logger.info("Flushing %d pending album task(s) before shutdown", len(pending))
+    _album_wakeup.set()
+    await asyncio.gather(*pending, return_exceptions=True)
+    _album_wakeup.clear()
 
 
 async def _forward_tg_post(message: TgMessage, max_channel_id: int) -> None:
     text = _message_text(message)
     rich, text_format = telegram_rich_text(message)
-    mid = await send_to_max(
+    mids, _dropped = await send_to_max(
         max_channel_id,
         rich or text,
         [message],
         text_format=text_format,
     )
-    if mid:
+    if mids:
         message_map.link_pair(
             tg_chat_id=message.chat.id,
             tg_message_ids=[message.message_id],
             max_chat_id=max_channel_id,
-            max_mid=mid,
+            max_mids=mids,
         )
 
 
-async def _edit_max_from_tg(message: TgMessage, max_channel_id: int, max_mid: str) -> None:
+async def _delete_max_messages(max_channel_id: int, mids: list[str]) -> None:
+    for mid in mids:
+        try:
+
+            async def _delete(message_id: str = mid) -> None:
+                await max_bot.delete_message(message_id)
+
+            await retry_async(
+                _delete,
+                attempts=3,
+                base_delay=0.5,
+                label=f"MAX delete {mid}",
+            )
+        except Exception as exc:
+            logger.warning("Failed to delete MAX message %s: %s", mid, exc)
+
+
+async def _edit_max_from_tg(
+    message: TgMessage,
+    max_channel_id: int,
+    max_mids: list[str],
+    tg_message_ids: list[int],
+) -> None:
     text = _message_text(message)
     rich, text_format = telegram_rich_text(message)
-    await send_to_max(
+    kept_attachments = None
+    outgoing = [message]
+    if len(tg_message_ids) > 1 and max_mids:
+        kept_attachments = await _existing_max_uploads(max_mids[0])
+        if not kept_attachments:
+            logger.warning(
+                "Album edit skipped for TG %s; MAX %s has no reusable attachments",
+                message.message_id,
+                max_mids[0],
+            )
+            return
+        outgoing = []
+        logger.info(
+            "Album edit keeps %d existing MAX attachments on %s",
+            len(kept_attachments),
+            max_mids[0],
+        )
+    kept, dropped = await send_to_max(
         max_channel_id,
         rich or text,
-        [message],
+        outgoing,
         text_format=text_format,
-        edit_mid=max_mid,
+        edit_mids=max_mids,
+        kept_attachments=kept_attachments,
     )
+    if kept:
+        message_map.link_pair(
+            tg_chat_id=message.chat.id,
+            tg_message_ids=tg_message_ids,
+            max_chat_id=max_channel_id,
+            max_mids=kept,
+        )
+    else:
+        for tg_message_id in tg_message_ids:
+            message_map.unlink_by_tg(message.chat.id, tg_message_id)
+    if dropped:
+        await _delete_max_messages(max_channel_id, dropped)
 
 
 @tg_dp.channel_post(F.chat.id.in_(config.TG_CHANNEL_IDS))
@@ -322,15 +599,13 @@ async def on_channel_post(message: TgMessage) -> None:
 
         buffer.messages.append(message)
         buffer.version += 1
-        asyncio.create_task(
-            _album_debounce(album_key, buffer.version),
-            name=f"album-{album_key}-{buffer.version}",
-        )
+        _schedule_album(album_key, buffer.version)
         return
 
     forward_queue.submit(
         _forward_tg_post(message, max_channel_id),
         name=f"tg2max-{tg_chat_id}-{message.message_id}",
+        order_key=f"tg2max:{max_channel_id}",
     )
 
 
@@ -342,9 +617,8 @@ async def on_edited_channel_post(message: TgMessage) -> None:
     if max_channel_id is None:
         return
 
-    if tg_outbound.seen(f"{tg_chat_id}:{message.message_id}"):
-        return
-
+    # A mirrored post stays in tg_outbound after we create it. That guard is for
+    # channel_post echoes only; an edit here is a person changing the message.
     mapping = message_map.get_max_for_tg(tg_chat_id, message.message_id)
     if not mapping:
         logger.info(
@@ -354,16 +628,18 @@ async def on_edited_channel_post(message: TgMessage) -> None:
         )
         return
 
-    max_mid = mapping["max_mid"]
+    max_mids = message_map.max_mids_of(mapping)
+    tg_message_ids = list(mapping.get("tg_message_ids") or [message.message_id])
     logger.info(
-        "Edited TG post %s:%s → edit MAX %s",
+        "Edited TG post %s:%s → edit %d MAX part(s)",
         tg_chat_id,
         message.message_id,
-        max_mid,
+        len(max_mids),
     )
     forward_queue.submit(
-        _edit_max_from_tg(message, max_channel_id, max_mid),
+        _edit_max_from_tg(message, max_channel_id, max_mids, tg_message_ids),
         name=f"tg-edit-{message.message_id}",
+        order_key=f"tg2max:{max_channel_id}",
     )
 
 

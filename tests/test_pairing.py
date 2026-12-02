@@ -6,6 +6,7 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import claims
@@ -26,10 +27,12 @@ class _StoreCase(unittest.TestCase):
         self._max = dict(config.MAX_TO_TG)
         self._tg_ids = set(config.TG_CHANNEL_IDS)
         self._max_ids = set(config.MAX_CHANNEL_IDS)
-        self.patches = [
+        self.patches: list[Any] = [
             mock.patch.object(pairs, "STORE_PATH", root / "channel_pairs.json"),
             mock.patch.object(pairs, "DATA_DIR", root),
-            mock.patch.object(discovery, "STORE_PATH", root / "discovered_channels.json"),
+            mock.patch.object(
+                discovery, "STORE_PATH", root / "discovered_channels.json"
+            ),
             mock.patch.object(discovery, "DATA_DIR", root),
             mock.patch.object(config, "ENV_CHANNEL_PAIRS", []),
         ]
@@ -105,6 +108,8 @@ class PairStoreTests(_StoreCase):
         with self.assertRaises(pairs.PairError):
             pairs.add_pair(-100, -701)
         removed = pairs.remove_by_tg(-100)
+        self.assertIsNotNone(removed)
+        assert removed is not None
         self.assertEqual(removed["max_id"], -700)
         self.assertNotIn(-100, config.TG_CHANNEL_IDS)
 
@@ -132,6 +137,12 @@ class PairStoreTests(_StoreCase):
                 self.assertTrue(any(b.payload == "lnk:u:-30" for b in menu.buttons))
 
         asyncio.run(run())
+
+    def test_unreadable_store_is_not_overwritten(self) -> None:
+        pairs.STORE_PATH.write_text("{", encoding="utf-8")
+        pairs.load()
+        self.assertEqual(pairs.STORE_PATH.read_text(encoding="utf-8"), "{")
+        self.assertEqual(config.TG_TO_MAX, {})
 
     def test_added_by_is_kept(self) -> None:
         discovery.register_telegram_channel(
@@ -180,12 +191,19 @@ class WizardTests(_StoreCase):
 
         async def run() -> None:
             with (
-                mock.patch.object(linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)),
+                mock.patch.object(
+                    linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)
+                ),
                 mock.patch.object(linking, "_notify", new=mock.AsyncMock()) as notify,
             ):
                 issued = await linking.issue("tg", 10, -100)
                 self.assertTrue(issued.text.startswith("Код "))
-                self.assertTrue(any(button.url and "max.ru/maxbot?start=" in button.url for button in issued.buttons))
+                self.assertTrue(
+                    any(
+                        button.url and "max.ru/maxbot?start=" in button.url
+                        for button in issued.buttons
+                    )
+                )
                 code = next(iter(claims._claims))
                 question = await linking.redeem("max", 20, claims.pretty(code))
                 self.assertIn("Связать", question.text)
@@ -211,7 +229,9 @@ class WizardTests(_StoreCase):
 
         async def run() -> None:
             with (
-                mock.patch.object(linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)),
+                mock.patch.object(
+                    linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)
+                ),
                 mock.patch.object(linking, "_notify", new=mock.AsyncMock()),
             ):
                 await linking.issue("tg", 10, -100)
@@ -222,7 +242,7 @@ class WizardTests(_StoreCase):
                 self.assertIn("lnk:p:-701", payloads)
                 question = await linking.handle_payload("max", 20, "lnk:p:-701")
                 self.assertIn("Other", question.text)
-                done = await linking.confirm("max", 20)
+                await linking.confirm("max", 20)
                 self.assertEqual(config.TG_TO_MAX[-100], -701)
 
         asyncio.run(run())
@@ -231,7 +251,9 @@ class WizardTests(_StoreCase):
         self._channels()
 
         async def run() -> None:
-            with mock.patch.object(linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)):
+            with mock.patch.object(
+                linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)
+            ):
                 await linking.issue("max", 20, -700)
                 code = next(iter(claims._claims))
                 wrong = await linking.redeem("max", 20, code)
@@ -249,7 +271,9 @@ class WizardTests(_StoreCase):
         self._channels()
 
         async def run() -> None:
-            with mock.patch.object(linking, "_api_is_admin", new=mock.AsyncMock(return_value=None)):
+            with mock.patch.object(
+                linking, "_api_is_admin", new=mock.AsyncMock(return_value=None)
+            ):
                 allowed = await linking.issue("tg", 10, -100)
                 self.assertIn("Код", allowed.text)
                 denied = await linking.issue("tg", 11, -100)
@@ -261,7 +285,9 @@ class WizardTests(_StoreCase):
         discovery.register_max_channel(-800, title="Group", status="added", added_by=20)
 
         async def run() -> None:
-            with mock.patch.object(linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)):
+            with mock.patch.object(
+                linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)
+            ):
                 screen = await linking.menu("max", 20)
                 self.assertFalse(screen.buttons)
 

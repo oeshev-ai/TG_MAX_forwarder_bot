@@ -8,7 +8,12 @@ from aiogram import F
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 import claims
 import linking
@@ -41,7 +46,7 @@ async def _send(message: Message, screen: Screen) -> None:
 async def _edit(query: CallbackQuery, screen: Screen) -> None:
     markup = _markup(screen)
     message = query.message
-    if message is not None:
+    if isinstance(message, Message):
         try:
             await message.edit_text(screen.text, reply_markup=markup)
         except TelegramBadRequest as exc:
@@ -52,7 +57,8 @@ async def _edit(query: CallbackQuery, screen: Screen) -> None:
 
 
 def _is_code(message: Message) -> bool:
-    return bool(message.text) and claims.looks_like_code(message.text)
+    text = message.text
+    return text is not None and claims.looks_like_code(text)
 
 
 @tg_dp.message(CommandStart(), _PRIVATE)

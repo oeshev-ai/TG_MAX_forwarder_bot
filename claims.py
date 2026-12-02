@@ -76,7 +76,9 @@ def note_failure(home: str, user_id: int, *, now: float | None = None) -> None:
     _failures[(home, user_id)] = recent
 
 
-def issue(side: str, channel_id: int, issuer_user_id: int, *, now: float | None = None) -> str:
+def issue(
+    side: str, channel_id: int, issuer_user_id: int, *, now: float | None = None
+) -> str:
     moment = time.time() if now is None else now
     _drop_channel(side, channel_id)
     code = _unique_code()
@@ -133,7 +135,9 @@ def get_pending(home: str, user_id: int, *, now: float | None = None) -> Pending
     return pending
 
 
-def set_chosen(home: str, user_id: int, channel_id: int, *, now: float | None = None) -> bool:
+def set_chosen(
+    home: str, user_id: int, channel_id: int, *, now: float | None = None
+) -> bool:
     pending = get_pending(home, user_id, now=now)
     if pending is None:
         return False
@@ -149,7 +153,9 @@ def release(home: str, user_id: int, *, now: float | None = None) -> None:
         _claims[pending.claim.code] = pending.claim
 
 
-def consume_pending(home: str, user_id: int, *, now: float | None = None) -> Pending | None:
+def consume_pending(
+    home: str, user_id: int, *, now: float | None = None
+) -> Pending | None:
     pending = get_pending(home, user_id, now=now)
     if pending is None:
         return None
@@ -182,7 +188,9 @@ def _drop_channel(side: str, channel_id: int) -> None:
 def _prune_failures(home: str, user_id: int, now: float | None) -> list[float]:
     moment = time.time() if now is None else now
     key = (home, user_id)
-    recent = [stamp for stamp in _failures.get(key, []) if moment - stamp < FAILURE_WINDOW_SEC]
+    recent = [
+        stamp for stamp in _failures.get(key, []) if moment - stamp < FAILURE_WINDOW_SEC
+    ]
     if recent:
         _failures[key] = recent
     else:

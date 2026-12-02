@@ -30,6 +30,7 @@ def _max_bot():
 
     return max_bot
 
+
 logger = logging.getLogger(__name__)
 
 OTHER = {"tg": "max", "max": "tg"}
@@ -64,7 +65,11 @@ def _with_menu(screen: Screen) -> Screen:
 def channel_label(entry: dict | None, fallback: int) -> str:
     if not entry:
         return str(fallback)
-    title = str(entry.get("title") or entry.get("id") or fallback).replace("\n", " ").strip()
+    title = (
+        str(entry.get("title") or entry.get("id") or fallback)
+        .replace("\n", " ")
+        .strip()
+    )
     username = entry.get("username")
     if username:
         title = f"{title} (@{username})"
@@ -79,7 +84,7 @@ def _button_text(text: str, limit: int = 60) -> str:
 
 
 def _split_payload(payload: str) -> tuple[str, str | None]:
-    rest = payload[4:] if payload.startswith("lnk:") else payload
+    rest = payload.removeprefix("lnk:")
     if ":" in rest:
         action, arg = rest.split(":", 1)
         return action, arg
@@ -167,9 +172,7 @@ async def _api_is_admin(platform: str, user_id: int, channel_id: int) -> bool | 
             )
             return None
         status = member.status
-        if status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}:
-            return True
-        return False
+        return status in {ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR}
 
     try:
         member = await _max_bot().get_chat_member(channel_id, user_id)
@@ -224,7 +227,9 @@ async def _manageable(home: str, user_id: int, *, unpaired_only: bool) -> list[d
 
 def _blocked_screen() -> Screen:
     return _with_menu(
-        Screen("Слишком много неверных кодов. Подождите 10 минут и запросите код заново.")
+        Screen(
+            "Слишком много неверных кодов. Подождите 10 минут и запросите код заново."
+        )
     )
 
 
@@ -263,8 +268,12 @@ async def channels_screen(home: str, user_id: int) -> Screen:
         home_id = pair["tg_id"] if home == "tg" else pair["max_id"]
         if not await user_can_manage(home, user_id, home_id):
             continue
-        tg_label = channel_label(discovery.get_channel("tg", pair["tg_id"]), pair["tg_id"])
-        max_label = channel_label(discovery.get_channel("max", pair["max_id"]), pair["max_id"])
+        tg_label = channel_label(
+            discovery.get_channel("tg", pair["tg_id"]), pair["tg_id"]
+        )
+        max_label = channel_label(
+            discovery.get_channel("max", pair["max_id"]), pair["max_id"]
+        )
         linked.append(f"• {tg_label} ↔ {max_label}")
     free = await _manageable(home, user_id, unpaired_only=True)
     lines: list[str] = []
@@ -276,17 +285,19 @@ async def channels_screen(home: str, user_id: int) -> Screen:
     if free:
         lines.append("")
         lines.append("Без пары:")
-        lines.extend(
-            f"• {channel_label(entry, int(entry['id']))}" for entry in free
-        )
+        lines.extend(f"• {channel_label(entry, int(entry['id']))}" for entry in free)
     return _with_menu(Screen("\n".join(lines)))
 
 
 async def issue(home: str, user_id: int, channel_id: int) -> Screen:
     if not await user_can_manage(home, user_id, channel_id):
         return _with_menu(Screen("Этот канал вам недоступен."))
-    if channel_id in (config.TG_CHANNEL_IDS if home == "tg" else config.MAX_CHANNEL_IDS):
-        return _with_menu(Screen("Канал уже связан. Сначала снимите связь через /unlink."))
+    if channel_id in (
+        config.TG_CHANNEL_IDS if home == "tg" else config.MAX_CHANNEL_IDS
+    ):
+        return _with_menu(
+            Screen("Канал уже связан. Сначала снимите связь через /unlink.")
+        )
     code = claims.issue(home, channel_id, user_id)
     entry = discovery.get_channel(home, channel_id)
     label = channel_label(entry, channel_id)
@@ -294,8 +305,10 @@ async def issue(home: str, user_id: int, channel_id: int) -> Screen:
     lines = [
         f"Код {claims.pretty(code)} для канала «{label}».",
         "",
-        f"Отправьте его боту в {other} в течение 10 минут. "
-        "Код одноразовый. В канал его отправлять не нужно.",
+        (
+            f"Отправьте его боту в {other} в течение 10 минут. "
+            "Код одноразовый. В канал его отправлять не нужно."
+        ),
     ]
     buttons: list[Button] = []
     url = _deep_link(home, code)
@@ -338,18 +351,24 @@ async def redeem(home: str, user_id: int, raw: str) -> Screen:
         return _pick_screen(home, pending.claim, channels)
     if not claims.looks_like_code(raw):
         return _with_menu(
-            Screen("Не вижу кода. Пришлите 8 символов, которые выдал бот на другой стороне.")
+            Screen(
+                "Не вижу кода. Пришлите 8 символов, которые выдал бот на другой стороне."
+            )
         )
     claim = claims.lookup(raw)
     if claim is None:
         claims.note_failure(home, user_id)
-        return _with_menu(Screen("Код не найден или истёк. Запросите новый на другой стороне."))
+        return _with_menu(
+            Screen("Код не найден или истёк. Запросите новый на другой стороне.")
+        )
     if claim.side == home:
         where = PLATFORM_NAME[OTHER[home]]
         return _with_menu(Screen(f"Этот код нужно отправить боту в {where}."))
     if not await user_can_manage(claim.side, claim.issuer_user_id, claim.channel_id):
         return _with_menu(
-            Screen("Права на исходный канал уже не подтверждаются. Запросите новый код.")
+            Screen(
+                "Права на исходный канал уже не подтверждаются. Запросите новый код."
+            )
         )
     channels = await _manageable(home, user_id, unpaired_only=True)
     if not channels:
@@ -362,7 +381,9 @@ async def redeem(home: str, user_id: int, raw: str) -> Screen:
         )
     chosen = int(channels[0]["id"]) if len(channels) == 1 else None
     if claims.hold(raw, home, user_id, chosen) is None:
-        return _with_menu(Screen("Код не найден или истёк. Запросите новый на другой стороне."))
+        return _with_menu(
+            Screen("Код не найден или истёк. Запросите новый на другой стороне.")
+        )
     if chosen is None:
         return _pick_screen(home, claim, channels)
     return await _confirm_screen(home, user_id)
@@ -435,7 +456,9 @@ async def confirm(home: str, user_id: int) -> Screen:
     if not await user_can_manage(claim.side, claim.issuer_user_id, claim.channel_id):
         claims.consume_pending(home, user_id)
         return _with_menu(
-            Screen("Права на исходный канал уже не подтверждаются. Запросите новый код.")
+            Screen(
+                "Права на исходный канал уже не подтверждаются. Запросите новый код."
+            )
         )
     linked_by_tg = claim.issuer_user_id if claim.side == "tg" else user_id
     linked_by_max = user_id if claim.side == "tg" else claim.issuer_user_id
@@ -474,7 +497,9 @@ async def unlink_menu(home: str, user_id: int) -> Screen:
         if not await user_can_manage(home, user_id, home_id):
             continue
         label = channel_label(discovery.get_channel(home, home_id), home_id)
-        buttons.append(Button(_button_text(f"Снять: {label}"), payload=f"lnk:u:{pair['tg_id']}"))
+        buttons.append(
+            Button(_button_text(f"Снять: {label}"), payload=f"lnk:u:{pair['tg_id']}")
+        )
     if not buttons:
         return _with_menu(Screen("Нет связей, которые вы можете снять."))
     buttons.append(_menu_button())
@@ -491,7 +516,9 @@ async def unlink_ask(home: str, user_id: int, tg_id: int | None) -> Screen:
     if not await user_can_manage(home, user_id, home_id):
         return _with_menu(Screen("Эту связь вы снять не можете."))
     tg_label = channel_label(discovery.get_channel("tg", pair["tg_id"]), pair["tg_id"])
-    max_label = channel_label(discovery.get_channel("max", pair["max_id"]), pair["max_id"])
+    max_label = channel_label(
+        discovery.get_channel("max", pair["max_id"]), pair["max_id"]
+    )
     return Screen(
         f"Снять связь «{tg_label}» ↔ «{max_label}»?\nНовые посты пересылаться не будут.",
         [
@@ -514,7 +541,11 @@ async def unlink_do(home: str, user_id: int, tg_id: int | None) -> Screen:
     text = "Связь снята. Новые посты больше не пересылаются."
     if removed:
         other = OTHER[home]
-        other_user = removed.get("linked_by_max") if other == "max" else removed.get("linked_by_tg")
+        other_user = (
+            removed.get("linked_by_max")
+            if other == "max"
+            else removed.get("linked_by_tg")
+        )
         if other_user:
             await _notify(other, int(other_user), text)
     return _with_menu(Screen(text))

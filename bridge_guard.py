@@ -32,6 +32,11 @@ class IdGuard:
         del self._items[key]
         return True
 
+    def discard(self, key: str) -> None:
+        now = time.monotonic()
+        self._purge(now)
+        self._items.pop(key, None)
+
     def _purge(self, now: float) -> None:
         expired = [key for key, expires_at in self._items.items() if expires_at <= now]
         for key in expired:
@@ -56,11 +61,27 @@ def content_fingerprint(text: str, attachments=None) -> str:
         vtoken = str(getattr(att, "token", "") or "")
         filename = str(getattr(att, "filename", "") or "")
         parts.append(f"{att_type}:{photo_id}:{token}:{vtoken}:{url}:{filename}")
+        lat = getattr(att, "latitude", None)
+        lon = getattr(att, "longitude", None)
+        if lat is not None or lon is not None:
+            parts.append(f"{lat}:{lon}")
     return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 # Outbound ids we created — skip when the same update comes back.
 # Fingerprints use a shorter TTL; mids can live longer via the same guard.
+# Edit echoes are one-shot and separate: a create mark must not swallow a later user edit.
 max_outbound = IdGuard(ttl_sec=300.0)
+max_edit_outbound = IdGuard(ttl_sec=120.0)
 tg_outbound = IdGuard(ttl_sec=300.0)
 fp_outbound = IdGuard(ttl_sec=60.0)
+
+
+def own_max_echo(max_channel_id: int, mid: str | None, *, edited: bool) -> bool:
+    """True when this MAX update is the echo of a post or edit we just made."""
+    if not mid:
+        return False
+    key = f"{max_channel_id}:{mid}"
+    if edited:
+        return max_edit_outbound.consume(key)
+    return max_outbound.seen(key)
