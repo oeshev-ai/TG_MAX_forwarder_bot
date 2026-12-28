@@ -1,4 +1,4 @@
-"""Touch a file when a polling cycle finishes.
+"""Touch a file when a polling request succeeds.
 
 Docker's healthcheck reads the file. A live PID is not enough: long polling
 can be stuck inside one request while the process stays up.
@@ -40,14 +40,15 @@ def beat(name: str) -> None:
 
 
 def install(max_dp, tg_bot) -> None:
-    """Record a beat after each MAX and Telegram getUpdates returns."""
+    """Record a beat after each successful MAX and Telegram getUpdates."""
     original = max_dp._fetch_updates_once
 
     async def _fetch(bot):
-        try:
-            return await original(bot)
-        finally:
+        # maxapi logs a failed request and returns None. An empty poll is a dict.
+        events = await original(bot)
+        if events is not None:
             beat("max")
+        return events
 
     max_dp._fetch_updates_once = _fetch
 

@@ -46,8 +46,14 @@ from formatting import (
     wrap_blockquote,
 )
 from forward_queue import forward_queue
-from loader import max_bot, max_dp, tg_bot
-from media_limits import TG_PHOTO_LIMIT, TG_UPLOAD_LIMIT, telegram_upload_kind
+from loader import max_bot, max_dp, max_media_bot, tg_bot
+from media_limits import (
+    TG_PHOTO_LIMIT,
+    TG_UPLOAD_LIMIT,
+    TRANSFER_TIMEOUT_SEC,
+    album_chunks,
+    telegram_upload_kind,
+)
 from retry_util import retry_async
 
 try:
@@ -380,7 +386,7 @@ async def _download_max_attachments(
             if tmpdir is None:
                 tmpdir = Path(tempfile.mkdtemp(prefix="max2tg_"))
 
-            path = await max_bot.download_file(url, tmpdir)
+            path = await max_media_bot.download_file(url, tmpdir)
             downloaded.append(TgPiece(kind=kind, path=Path(path)))
 
         return downloaded, tmpdir
@@ -425,6 +431,12 @@ async def _send_telegram_text(
             sent = await tg_bot.send_message(chat_id=tg_channel_id, text=plain)
         ids.extend(_mark_tg_messages(tg_channel_id, sent))
     return ids
+
+
+def _caption_too_long(caption: str, parse_mode) -> bool:
+    """Telegram applies the limit after parsing, so tags do not count."""
+    visible = caption if parse_mode is None else html_to_plain(caption)
+    return len(visible) > TG_CAPTION_LIMIT
 
 
 def _telegram_caption(text: str, attachments) -> str | None:
@@ -487,10 +499,9 @@ async def send_to_telegram(
         if caption and parse_mode is not None:
             text_kwargs["parse_mode"] = parse_mode
 
-        if files and caption and len(caption) > TG_CAPTION_LIMIT:
+        if files and caption and _caption_too_long(caption, parse_mode):
             logger.info(
-                "Caption too long for Telegram (%d > %d), sending text separately",
-                len(caption),
+                "Caption is above Telegram's %d characters, sending text separately",
                 TG_CAPTION_LIMIT,
             )
             separate_text = caption
@@ -546,6 +557,7 @@ async def send_to_telegram(
         media_text_kwargs = text_kwargs if media_caption else {}
 
         async def _send_one(kind: str, path: Path, caption_value, kwargs):
+            kwargs = {**kwargs, "request_timeout": TRANSFER_TIMEOUT_SEC}
             file = FSInputFile(path)
             if kind == "photo":
                 return await tg_bot.send_photo(
@@ -570,11 +582,13 @@ async def send_to_telegram(
                         return await tg_bot.send_video_note(
                             chat_id=tg_channel_id,
                             video_note=file,
+                            request_timeout=TRANSFER_TIMEOUT_SEC,
                         )
                     return await tg_bot.send_video_note(
                         chat_id=tg_channel_id,
                         video_note=file,
                         length=384,
+                        request_timeout=TRANSFER_TIMEOUT_SEC,
                     )
                 except TelegramBadRequest as exc:
                     logger.warning(
@@ -634,6 +648,24 @@ async def send_to_telegram(
                 sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
                 logger.info("Forwarded location to Telegram %s", tg_channel_id)
 
+        async def _send_groups(items: list, label: str) -> None:
+            for group in album_chunks(items):
+
+                async def _send_group(group=group):
+                    return await tg_bot.send_media_group(
+                        chat_id=tg_channel_id,
+                        media=group,
+                        request_timeout=TRANSFER_TIMEOUT_SEC,
+                    )
+
+                sent = await retry_async(
+                    _send_group,
+                    attempts=3,
+                    base_delay=1.0,
+                    label=f"TG {label} {tg_channel_id}",
+                )
+                sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
+
         if len(files) == 1:
             piece = files[0]
             single_path = _media_path(piece)
@@ -685,18 +717,7 @@ async def send_to_telegram(
                             )
                         )
 
-                async def _send_album():
-                    return await tg_bot.send_media_group(
-                        chat_id=tg_channel_id, media=album
-                    )
-
-                sent = await retry_async(
-                    _send_album,
-                    attempts=3,
-                    base_delay=1.0,
-                    label=f"TG media_group {tg_channel_id}",
-                )
-                sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
+                await _send_groups(album, "media_group")
             elif kinds == {"document"}:
                 documents = [
                     InputMediaDocument(
@@ -707,18 +728,7 @@ async def send_to_telegram(
                     for index, piece in enumerate(files)
                 ]
 
-                async def _send_documents():
-                    return await tg_bot.send_media_group(
-                        chat_id=tg_channel_id, media=documents
-                    )
-
-                sent = await retry_async(
-                    _send_documents,
-                    attempts=3,
-                    base_delay=1.0,
-                    label=f"TG docs {tg_channel_id}",
-                )
-                sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
+                await _send_groups(documents, "docs")
             elif kinds == {"audio"}:
                 audios = [
                     InputMediaAudio(
@@ -729,18 +739,7 @@ async def send_to_telegram(
                     for index, piece in enumerate(files)
                 ]
 
-                async def _send_audios():
-                    return await tg_bot.send_media_group(
-                        chat_id=tg_channel_id, media=audios
-                    )
-
-                sent = await retry_async(
-                    _send_audios,
-                    attempts=3,
-                    base_delay=1.0,
-                    label=f"TG audio {tg_channel_id}",
-                )
-                sent_ids.extend(_mark_tg_messages(tg_channel_id, sent))
+                await _send_groups(audios, "audio")
             else:
                 for index, piece in enumerate(files):
                     item_caption = media_caption if index == 0 else None
@@ -956,8 +955,22 @@ def _extract_max_content(message) -> tuple[str | None, str, list, object | None]
     return mid, text, attachments, parse_mode
 
 
-async def _compose_max_parts(mids: list[str], current) -> tuple[str, list, object | None] | None:
-    """Join every part of one MAX post. None when a sibling cannot be loaded."""
+async def _compose_max_parts(
+    mids: list[str], current, gaps: list[str] | None = None
+) -> tuple[str, list, object | None] | None:
+    """Join every part of one MAX post. None when a sibling cannot be loaded.
+
+    ``gaps`` is the whitespace cut between the parts. Links saved without it get
+    a line break: that is where a long text is normally cut.
+    """
+
+    def _join(texts: list[str]) -> str:
+        joined = texts[0] if texts else ""
+        for index, text in enumerate(texts[1:]):
+            gap = gaps[index] if gaps and index < len(gaps) else "\n"
+            joined += gap + text
+        return joined
+
     current_mid = getattr(getattr(current, "body", None), "mid", None)
     pieces: list[tuple[str, object | None]] = []
     attachments: list = []
@@ -979,7 +992,7 @@ async def _compose_max_parts(mids: list[str], current) -> tuple[str, list, objec
         pieces.append((text, part_mode))
     modes = [mode for _, mode in pieces if mode is not None]
     if not modes:
-        return "".join(text for text, _ in pieces), attachments, None
+        return _join([text for text, _ in pieces]), attachments, None
     if any(mode == ParseMode.HTML for mode in modes):
         # A plain sibling still contains raw "<". Sending the join as HTML
         # would treat that as markup, so escape every part that is not HTML.
@@ -987,8 +1000,8 @@ async def _compose_max_parts(mids: list[str], current) -> tuple[str, list, objec
             text if mode == ParseMode.HTML else html.escape(text)
             for text, mode in pieces
         ]
-        return "".join(merged), attachments, ParseMode.HTML
-    return "".join(text for text, _ in pieces), attachments, modes[0]
+        return _join(merged), attachments, ParseMode.HTML
+    return _join([text for text, _ in pieces]), attachments, modes[0]
 
 
 def _tg_not_modified(exc: BaseException) -> bool:
@@ -1089,6 +1102,7 @@ async def _edit_media_message(
                 chat_id=tg_channel_id,
                 message_id=message_id,
                 media=media,
+                request_timeout=TRANSFER_TIMEOUT_SEC,
             )
         except TelegramBadRequest as exc:
             if caption and parse_mode is not None and "can't parse" in str(exc).lower():
@@ -1098,6 +1112,7 @@ async def _edit_media_message(
                     chat_id=tg_channel_id,
                     message_id=message_id,
                     media=fallback,
+                    request_timeout=TRANSFER_TIMEOUT_SEC,
                 )
                 return
             raise
@@ -1151,7 +1166,7 @@ async def _edit_tg_in_place(
 
         if points or any(item.kind == "video_note" for item in files):
             return "replace"
-        if files and caption and len(caption) > TG_CAPTION_LIMIT:
+        if files and caption and _caption_too_long(caption, parse_mode):
             return "replace"
         for piece in files:
             size = _media_path(piece).stat().st_size
@@ -1322,6 +1337,7 @@ async def _apply_max_edit_to_tg(
         tg_message_ids=tg_ids,
         max_chat_id=max_channel_id,
         max_mids=list(max_mids or [mid]),
+        part_gaps=(prev or {}).get("part_gaps"),
     )
     stored = message_map.get_tg_for_max(max_channel_id, mid) or {}
     stored_ids = [int(item) for item in (stored.get("tg_message_ids") or [])]
@@ -1379,7 +1395,9 @@ async def _forward_max_post(
         grouped = message_map.get_tg_for_max(max_channel_id, mid)
         part_mids = message_map.max_mids_of(grouped)
         if len(part_mids) > 1:
-            composed = await _compose_max_parts(part_mids, message)
+            composed = await _compose_max_parts(
+                part_mids, message, (grouped or {}).get("part_gaps")
+            )
             if composed is None:
                 logger.warning(
                     "Skip edit of MAX %s; a sibling part could not be loaded",
@@ -1496,12 +1514,12 @@ async def on_max_message_removed(event: MessageRemoved) -> None:
     if tg_channel_id is None:
         return
 
-    mapping = message_map.unlink_by_max(max_channel_id, mid)
-    if not mapping:
-        logger.info("No TG mapping for deleted MAX mid=%s", mid)
-        return
-
     async def _delete_all() -> None:
+        # Looked up inside the job: the post itself may still be in the queue.
+        mapping = message_map.unlink_by_max(max_channel_id, mid)
+        if not mapping:
+            logger.info("No TG mapping for deleted MAX mid=%s", mid)
+            return
         for tg_message_id in mapping.get("tg_message_ids") or []:
             try:
 

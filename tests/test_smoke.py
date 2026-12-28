@@ -1067,7 +1067,7 @@ class MediaLimitTests(unittest.TestCase):
             calls["get_file"] += 1
             return SimpleNamespace(file_path="files/v.mp4")
 
-        async def _save(_path, destination):
+        async def _save(_path, destination, **_kwargs):
             Path(destination).write_bytes(b"ok")
 
         from pathlib import Path

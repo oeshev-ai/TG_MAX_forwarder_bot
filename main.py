@@ -11,7 +11,7 @@ import max_compat
 import message_map
 import pairs
 from forward_queue import forward_queue
-from loader import max_bot, max_dp, tg_bot, tg_dp
+from loader import max_bot, max_dp, max_media_bot, tg_bot, tg_dp
 
 max_compat.apply()
 import handlers.max_handlers
@@ -50,8 +50,10 @@ async def _close_bots() -> None:
         except Exception as exc:
             logger.warning("Error closing Telegram session: %s", exc)
 
-    close_session = getattr(max_bot, "close_session", None)
-    if close_session is not None:
+    for bot in (max_bot, max_media_bot):
+        close_session = getattr(bot, "close_session", None)
+        if close_session is None:
+            continue
         try:
             result = close_session()
             if asyncio.iscoroutine(result):

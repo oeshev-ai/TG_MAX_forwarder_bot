@@ -28,6 +28,9 @@ tests/
 # Environment
 .env
 
+# Runtime state is mounted as a volume
+data/
+
 # Documentation
 README.md
 *.md

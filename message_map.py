@@ -318,11 +318,17 @@ def link_pair(
     max_chat_id: int,
     max_mid: str | None = None,
     max_mids: list[str] | None = None,
+    caption_tg_id: int | None = None,
+    media_id: str | None = None,
+    part_gaps: list[str] | None = None,
 ) -> None:
     """Record bidirectional mapping for a forwarded post.
 
     A long post is several MAX messages. Every part points at the same
     Telegram ids, so an edit or delete of any part covers the whole post.
+    ``caption_tg_id`` is the album frame whose caption became the MAX text.
+    ``media_id`` is the Telegram file that a single post carries in MAX.
+    ``part_gaps`` is the whitespace that was cut between the MAX parts.
     """
     mids = _unique([*(max_mids or []), *([max_mid] if max_mid else [])])
     if not tg_message_ids or not mids:
@@ -335,7 +341,7 @@ def link_pair(
         _drop_posts_touching(data, tg_chat_id, tg_message_ids)
         linked_at = time.time()
         for mid in mids:
-            data["max_to_tg"][_max_key(max_chat_id, mid)] = {
+            back: dict[str, Any] = {
                 "tg_chat_id": tg_chat_id,
                 "tg_message_ids": list(tg_message_ids),
                 "max_chat_id": max_chat_id,
@@ -343,13 +349,21 @@ def link_pair(
                 "max_mids": list(mids),
                 "linked_at": linked_at,
             }
+            if part_gaps and len(mids) > 1:
+                back["part_gaps"] = list(part_gaps)
+            data["max_to_tg"][_max_key(max_chat_id, mid)] = back
         for message_id in tg_message_ids:
-            data["tg_to_max"][_tg_key(tg_chat_id, message_id)] = {
+            row = {
                 "max_chat_id": max_chat_id,
                 "max_mid": mids[0],
                 "max_mids": list(mids),
                 "linked_at": linked_at,
             }
+            if caption_tg_id is not None:
+                row["caption_tg_id"] = caption_tg_id
+            if media_id is not None:
+                row["media_id"] = media_id
+            data["tg_to_max"][_tg_key(tg_chat_id, message_id)] = row
         _mark_locked()
     logger.info(
         "Mapped TG %s %s ↔ %d MAX part(s)",

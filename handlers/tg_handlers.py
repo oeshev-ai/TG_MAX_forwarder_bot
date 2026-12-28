@@ -1,7 +1,8 @@
 import asyncio
 import html
 import logging
-import os
+import re
+import shutil
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,10 +29,10 @@ from bridge_guard import (
     own_tg_edit_echo,
     tg_outbound,
 )
-from formatting import split_max_text, telegram_rich_text
+from formatting import part_gaps, split_max_text, telegram_rich_text
 from forward_queue import forward_queue
-from loader import max_bot, tg_bot, tg_dp
-from media_limits import TG_DOWNLOAD_LIMIT
+from loader import max_bot, max_media_bot, tg_bot, tg_dp
+from media_limits import TG_DOWNLOAD_LIMIT, TRANSFER_TIMEOUT_SEC
 from retry_util import retry_async
 
 logger = logging.getLogger(__name__)
@@ -161,6 +162,15 @@ def _file_suffix(message: TgMessage) -> str | None:
     return None
 
 
+def _upload_name(message: TgMessage, suffix: str) -> str:
+    """Name MAX shows for the file: the original one, made safe for the disk."""
+    media = message.document or message.audio or message.video or message.animation
+    stem = (getattr(media, "file_name", None) or "").removesuffix(suffix)
+    # File systems count bytes, and one Cyrillic letter takes two.
+    stem = stem.encode("utf-8")[:180].decode("utf-8", errors="ignore").strip(" .")
+    return re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", f"{stem or 'file'}{suffix[:20]}")
+
+
 def _telegram_file_id(message: TgMessage) -> str | None:
     if message.photo:
         return message.photo[-1].file_id
@@ -203,6 +213,20 @@ def _telegram_file_size(message: TgMessage) -> int | None:
     return size if isinstance(size, int) else None
 
 
+def _telegram_media_id(message: TgMessage) -> str | None:
+    """Id that stays the same while the post keeps the same file."""
+    media = (
+        (message.photo[-1] if message.photo else None)
+        or message.video
+        or message.video_note
+        or message.animation
+        or message.document
+        or message.audio
+        or message.voice
+    )
+    return getattr(media, "file_unique_id", None)
+
+
 class FileTooLarge(Exception):
     """Telegram will not give this file to a bot. The rest of the post can go."""
 
@@ -221,23 +245,32 @@ async def _download_attachment(message: TgMessage) -> str | None:
     if size is not None and size > TG_DOWNLOAD_LIMIT:
         raise FileTooLarge(size)
 
-    try:
-        file_info = await tg_bot.get_file(file_id)
-    except TelegramBadRequest as exc:
-        if "too big" in str(exc).lower():
-            raise FileTooLarge(size) from exc
-        raise
-    if not file_info.file_path:
-        raise RuntimeError(f"Telegram file_path is empty for file_id={file_id}")
+    # Own directory per file: album items may share a name.
+    tmpdir = Path(tempfile.mkdtemp(prefix="tg2max_"))
+    temp_path = str(tmpdir / _upload_name(message, suffix))
 
-    fd, temp_path = tempfile.mkstemp(suffix=suffix)
-    os.close(fd)
+    async def _fetch() -> None:
+        file_info = await tg_bot.get_file(file_id)
+        if not file_info.file_path:
+            raise RuntimeError(f"Telegram file_path is empty for file_id={file_id}")
+        await tg_bot.download_file(
+            file_info.file_path,
+            destination=temp_path,
+            timeout=TRANSFER_TIMEOUT_SEC,
+        )
+
     try:
-        await tg_bot.download_file(file_info.file_path, destination=temp_path)
+        await retry_async(
+            _fetch,
+            attempts=3,
+            base_delay=1.0,
+            label=f"TG download {message.message_id}",
+        )
         return temp_path
-    except Exception:
-        if os.path.exists(temp_path):
-            os.remove(temp_path)
+    except BaseException as exc:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        if isinstance(exc, TelegramBadRequest) and "too big" in str(exc).lower():
+            raise FileTooLarge(size) from exc
         raise
 
 
@@ -324,12 +357,38 @@ async def _existing_max_uploads(mid: str) -> list[AttachmentUpload]:
     return attachment_uploads(getattr(body, "attachments", None) if body else None)
 
 
+async def _edit_max_message(client, mid: str, edit_key: str, send_kwargs: dict):
+    """Edit one MAX message and make sure MAX applied it.
+
+    MAX refuses an edit with HTTP 200 and ``success=false``. maxapi waits for a
+    file that is not processed yet only when it gets an HTTP error, so that
+    answer is polled here.
+    """
+    attempts = max_media_bot.after_upload_attempts
+    for attempt in range(1, attempts + 1):
+        # Mark before the request: the edit update can arrive while it is in flight.
+        max_edit_outbound.mark(edit_key)
+        result = await client.edit_message(message_id=mid, **send_kwargs)
+        reason = getattr(result, "message", None) or ""
+        if getattr(result, "success", None) is not False:
+            return result
+        if not reason.endswith(".not.processed") or attempt == attempts:
+            break
+        if attempt == 1:
+            logger.info("MAX is still processing the new file of %s, waiting", mid)
+        await asyncio.sleep(max_media_bot.after_upload_retry_delay)
+    raise RuntimeError(f"MAX did not apply the edit: {reason or 'no reason given'}")
+
+
 def _link_published(
     *,
     tg_chat_id: int | None,
     tg_message_ids: list[int] | None,
     max_channel_id: int,
     kept: list[str],
+    caption_tg_id: int | None = None,
+    media_id: str | None = None,
+    gaps: list[str] | None = None,
 ) -> None:
     """Remember parts that already reached MAX, including when a later part fails."""
     if tg_chat_id is None or not tg_message_ids or not kept:
@@ -339,6 +398,9 @@ def _link_published(
         tg_message_ids=list(tg_message_ids),
         max_chat_id=max_channel_id,
         max_mids=list(kept),
+        caption_tg_id=caption_tg_id,
+        media_id=media_id,
+        part_gaps=gaps,
     )
 
 
@@ -352,6 +414,8 @@ async def send_to_max(
     kept_attachments: list[AttachmentUpload] | None = None,
     tg_chat_id: int | None = None,
     tg_message_ids: list[int] | None = None,
+    caption_tg_id: int | None = None,
+    media_id: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Download media and send or edit a MAX post.
 
@@ -362,6 +426,7 @@ async def send_to_max(
     temp_files: list[str] = []
     attachments: list[InputMedia | AttachmentUpload | MaxLocation] = []
     kept: list[str] = []
+    gaps: list[str] = []
     oversized = 0
     text = merge_special_text(text, messages, is_html=text_format is not None)
 
@@ -408,6 +473,8 @@ async def send_to_max(
                         )
 
         pieces = split_max_text(text, is_html=text_format is not None) if text else []
+        if len(pieces) > 1:
+            gaps = part_gaps(text, pieces, is_html=text_format is not None)
         existing = [mid for mid in (edit_mids or []) if mid]
         if not pieces and not attachments and not existing:
             if oversized:
@@ -434,20 +501,28 @@ async def send_to_max(
             # None is omitted from the body, and a missing field leaves the old text.
             send_kwargs = {
                 "text": part if editing else (part or None),
-                "attachments": files or None,
+                "attachments": list(files) if files else None,
             }
             if part and keep_html and text_format is not None:
                 send_kwargs["format"] = text_format
 
-            async def _do_send():
-                if editing:
-                    return await max_bot.edit_message(message_id=editing, **send_kwargs)
-                return await max_bot.send_message(chat_id=max_channel_id, **send_kwargs)
+            uploads = any(isinstance(item, InputMedia) for item in files or [])
+            client = max_media_bot if uploads else max_bot
 
             edit_key = f"{max_channel_id}:{editing}" if editing else None
-            if edit_key:
-                # Mark before the request: the edit update can arrive while it is in flight.
-                max_edit_outbound.mark(edit_key)
+
+            async def _do_send():
+                if not editing or not edit_key:
+                    return await client.send_message(
+                        chat_id=max_channel_id, **send_kwargs
+                    )
+                # Keep the uploaded token, so a repeated edit does not upload again.
+                ready = send_kwargs["attachments"] or []
+                for index, item in enumerate(ready):
+                    if isinstance(item, InputMedia):
+                        ready[index] = await client.upload_media(item)
+                return await _edit_max_message(client, editing, edit_key, send_kwargs)
+
             try:
                 result = await retry_async(
                     _do_send,
@@ -511,15 +586,17 @@ async def send_to_max(
                 tg_message_ids=tg_message_ids,
                 max_channel_id=max_channel_id,
                 kept=kept,
+                caption_tg_id=caption_tg_id,
+                media_id=None if oversized else media_id,
+                gaps=gaps,
             )
         except Exception:
             logger.exception("Failed to map MAX parts %s that were already sent", kept)
         for path in temp_files:
-            if os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError as exc:
-                    logger.error("Error removing temp file %s: %s", path, exc)
+            try:
+                shutil.rmtree(Path(path).parent)
+            except OSError as exc:
+                logger.error("Error removing temp file %s: %s", path, exc)
 
 
 async def _flush_album(album_key: str, version: int) -> None:
@@ -531,17 +608,30 @@ async def _flush_album(album_key: str, version: int) -> None:
     messages = sorted(buffer.messages, key=lambda m: m.message_id)
     text = ""
     text_format = None
+    caption_tg_id = None
     for message in messages:
         rich, fmt = telegram_rich_text(message)
         if rich:
             text = rich
             text_format = fmt
+            caption_tg_id = message.message_id
             break
 
     max_channel_id = buffer.max_channel_id
     tg_chat_id = messages[0].chat.id
 
     async def _send_album() -> None:
+        if any(message.document or message.audio for message in messages):
+            # MAX takes one file per message. Separate posts also keep a
+            # one-to-one map, so each file can be edited or deleted alone.
+            for message in messages:
+                try:
+                    await _forward_tg_post(message, max_channel_id)
+                except Exception:
+                    logger.exception(
+                        "Album file %s was not forwarded to MAX", message.message_id
+                    )
+            return
         _mids, _dropped = await send_to_max(
             max_channel_id,
             text,
@@ -549,6 +639,7 @@ async def _flush_album(album_key: str, version: int) -> None:
             text_format=text_format,
             tg_chat_id=tg_chat_id,
             tg_message_ids=[m.message_id for m in messages],
+            caption_tg_id=caption_tg_id,
         )
         logger.info(
             "Forwarded media group %s (%d items) to MAX %s",
@@ -602,7 +693,10 @@ async def _forward_tg_post(message: TgMessage, max_channel_id: int) -> None:
         text_format=text_format,
         tg_chat_id=message.chat.id,
         tg_message_ids=[message.message_id],
+        media_id=_telegram_media_id(message),
     )
+
+
 async def _delete_max_messages(max_channel_id: int, mids: list[str]) -> None:
     for mid in mids:
         try:
@@ -620,17 +714,41 @@ async def _delete_max_messages(max_channel_id: int, mids: list[str]) -> None:
             logger.warning("Failed to delete MAX message %s: %s", mid, exc)
 
 
-async def _edit_max_from_tg(
-    message: TgMessage,
-    max_channel_id: int,
-    max_mids: list[str],
-    tg_message_ids: list[int],
-) -> None:
+async def _edit_max_from_tg(message: TgMessage, max_channel_id: int) -> None:
+    # Looked up inside the job: the post itself may still be in the queue.
+    mapping = message_map.get_max_for_tg(message.chat.id, message.message_id)
+    if not mapping:
+        logger.info(
+            "No MAX mapping for edited TG post %s:%s — skip",
+            message.chat.id,
+            message.message_id,
+        )
+        return
+
+    max_mids = message_map.max_mids_of(mapping)
+    tg_message_ids = list(mapping.get("tg_message_ids") or [message.message_id])
+    logger.info(
+        "Edited TG post %s:%s → edit %d MAX part(s)",
+        message.chat.id,
+        message.message_id,
+        len(max_mids),
+    )
     text = _message_text(message)
     rich, text_format = telegram_rich_text(message)
     kept_attachments = None
+    caption_tg_id = None
     outgoing = [message]
     if len(tg_message_ids) > 1 and max_mids:
+        # Only the frame that carries the caption may clear it.
+        if not text and mapping.get("caption_tg_id") != message.message_id:
+            logger.info(
+                "Album frame %s has no caption of its own; MAX %s is left as is "
+                "(replaced album media is not synced)",
+                message.message_id,
+                max_mids[0],
+            )
+            return
+        caption_tg_id = message.message_id if text else None
         kept_attachments = await _existing_max_uploads(max_mids[0])
         if not kept_attachments:
             logger.warning(
@@ -645,16 +763,40 @@ async def _edit_max_from_tg(
             len(kept_attachments),
             max_mids[0],
         )
-    kept, dropped = await send_to_max(
-        max_channel_id,
-        rich or text,
-        outgoing,
-        text_format=text_format,
-        edit_mids=max_mids,
-        kept_attachments=kept_attachments,
-        tg_chat_id=message.chat.id,
-        tg_message_ids=tg_message_ids,
-    )
+
+    media_id = _telegram_media_id(message) if outgoing else None
+
+    async def _edit(attachments: list[AttachmentUpload] | None):
+        return await send_to_max(
+            max_channel_id,
+            rich or text,
+            outgoing,
+            text_format=text_format,
+            edit_mids=max_mids,
+            kept_attachments=attachments,
+            tg_chat_id=message.chat.id,
+            tg_message_ids=tg_message_ids,
+            caption_tg_id=caption_tg_id,
+            media_id=media_id,
+        )
+
+    result = None
+    if media_id is not None and max_mids and mapping.get("media_id") == media_id:
+        # Only the caption changed: do not download and upload the file again.
+        try:
+            same_file = await _existing_max_uploads(max_mids[0])
+            if same_file:
+                logger.info("Edit reuses the file already in MAX %s", max_mids[0])
+                result = await _edit(same_file)
+        except Exception as exc:
+            logger.warning(
+                "Could not reuse the file of MAX %s, uploading it again: %s",
+                max_mids[0],
+                exc,
+            )
+    if result is None:
+        result = await _edit(kept_attachments)
+    kept, dropped = result
     if not kept:
         for tg_message_id in tg_message_ids:
             message_map.unlink_by_tg(message.chat.id, tg_message_id)
@@ -714,25 +856,17 @@ async def on_edited_channel_post(message: TgMessage) -> None:
 
     # A mirrored post stays in tg_outbound after we create it. That guard is for
     # channel_post echoes only; an edit here is a person changing the message.
-    mapping = message_map.get_max_for_tg(tg_chat_id, message.message_id)
-    if not mapping:
-        logger.info(
-            "No MAX mapping for edited TG post %s:%s — skip",
-            tg_chat_id,
-            message.message_id,
-        )
-        return
+    if message.media_group_id:
+        buffer = media_groups.get(_album_key(tg_chat_id, message.media_group_id))
+        if buffer is not None:
+            # The album is still being collected: send the edited frame instead.
+            for index, item in enumerate(buffer.messages):
+                if item.message_id == message.message_id:
+                    buffer.messages[index] = message
+                    return
 
-    max_mids = message_map.max_mids_of(mapping)
-    tg_message_ids = list(mapping.get("tg_message_ids") or [message.message_id])
-    logger.info(
-        "Edited TG post %s:%s → edit %d MAX part(s)",
-        tg_chat_id,
-        message.message_id,
-        len(max_mids),
-    )
     await forward_queue.submit(
-        _edit_max_from_tg(message, max_channel_id, max_mids, tg_message_ids),
+        _edit_max_from_tg(message, max_channel_id),
         name=f"tg-edit-{message.message_id}",
         order_key=f"tg2max:{max_channel_id}",
     )

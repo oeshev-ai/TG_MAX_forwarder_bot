@@ -269,6 +269,25 @@ def split_max_text(
     return [(chunk, False) for chunk in _plain_chunks(text, limit)]
 
 
+def part_gaps(text: str, parts: list[tuple[str, bool]], *, is_html: bool) -> list[str]:
+    """Whitespace dropped between the parts of a split text, so a join can restore it.
+
+    Empty when the parts cannot be matched against the text.
+    """
+    visible = html_to_plain(text) if is_html else text
+    gaps: list[str] = []
+    position = 0
+    for index, (part, part_is_html) in enumerate(parts):
+        shown = html_to_plain(part) if part_is_html else part
+        start = visible.find(shown, position)
+        if start < 0 or visible[position:start].strip():
+            return []
+        if index:
+            gaps.append(visible[position:start])
+        position = start + len(shown)
+    return gaps
+
+
 def adapt_html_tg_to_max(rich: str) -> str:
     """Map Telegram HTML tags to what MAX accepts."""
     rich = rich.replace("<u>", "<ins>").replace("</u>", "</ins>")

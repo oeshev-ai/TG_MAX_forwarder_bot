@@ -349,7 +349,8 @@ class MultipartMaxEditTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(seen["text"], "AAAABBBB")
+        # This link has no saved gap, so the parts are joined with a line break.
+        self.assertEqual(seen["text"], "AAAA\nBBBB")
         import message_map
 
         stored = message_map.get_tg_for_max(-7001, "mid-b")

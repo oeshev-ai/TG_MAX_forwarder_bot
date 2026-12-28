@@ -72,6 +72,9 @@ def save_store(data: dict[str, Any]) -> None:
             )
         _persist_failed = True
         return
+    # The file is current again. A stale memory copy would overwrite it later.
+    _persist_failed = False
+    _memory_store = None
 
 
 def _bucket(platform: str) -> str:
