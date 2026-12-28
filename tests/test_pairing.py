@@ -194,7 +194,7 @@ class WizardTests(_StoreCase):
                 mock.patch.object(
                     linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)
                 ),
-                mock.patch.object(linking, "_notify", new=mock.AsyncMock()) as notify,
+                mock.patch.object(linking, "notify", new=mock.AsyncMock()) as notify,
             ):
                 issued = await linking.issue("tg", 10, -100)
                 self.assertTrue(issued.text.startswith("Код "))
@@ -232,7 +232,7 @@ class WizardTests(_StoreCase):
                 mock.patch.object(
                     linking, "_api_is_admin", new=mock.AsyncMock(return_value=True)
                 ),
-                mock.patch.object(linking, "_notify", new=mock.AsyncMock()),
+                mock.patch.object(linking, "notify", new=mock.AsyncMock()),
             ):
                 await linking.issue("tg", 10, -100)
                 code = next(iter(claims._claims))

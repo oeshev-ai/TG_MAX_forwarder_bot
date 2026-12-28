@@ -82,6 +82,11 @@ def _parse_pairs() -> list[ChannelPair]:
 MAX_BOT_TOKEN = _require_str("MAX_BOT_TOKEN")
 TELEGRAM_BOT_TOKEN = _require_str("TELEGRAM_BOT_TOKEN")
 
+# Optional: this person also hears about posts that were not delivered. Pairs from
+# CHANNEL_PAIRS have no known owner, so without it their problems stay in the log.
+_alert_user = (os.getenv("ALERT_TG_USER_ID") or "").strip()
+ALERT_TG_USER_ID = _parse_int(_alert_user, "ALERT_TG_USER_ID") if _alert_user else None
+
 # Optional seed from the environment. Live pairs are loaded into the maps below.
 ENV_CHANNEL_PAIRS = _parse_pairs()
 

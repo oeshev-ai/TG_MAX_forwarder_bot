@@ -503,7 +503,7 @@ async def confirm(home: str, user_id: int) -> Screen:
     tg_label = channel_label(discovery.get_channel("tg", tg_id), tg_id)
     max_label = channel_label(discovery.get_channel("max", max_id), max_id)
     text = f"Готово. «{tg_label}» и «{max_label}» синхронизируются в обе стороны."
-    await _notify(claim.side, claim.issuer_user_id, text)
+    await notify(claim.side, claim.issuer_user_id, text)
     return _with_menu(Screen(text))
 
 
@@ -574,7 +574,7 @@ async def unlink_do(home: str, user_id: int, tg_id: int | None) -> Screen:
             else removed.get("linked_by_tg")
         )
         if other_user:
-            await _notify(other, int(other_user), text)
+            await notify(other, int(other_user), text)
     return _with_menu(Screen(text))
 
 
@@ -598,7 +598,8 @@ async def handle_payload(home: str, user_id: int, payload: str) -> Screen:
     return await menu(home, user_id)
 
 
-async def _notify(platform: str, user_id: int, text: str) -> None:
+async def notify(platform: str, user_id: int, text: str) -> bool:
+    """Send a private message. False when the person cannot be reached."""
     try:
         if platform == "tg":
             await _tg_bot().send_message(user_id, text)
@@ -606,3 +607,5 @@ async def _notify(platform: str, user_id: int, text: str) -> None:
             await _max_bot().send_message(user_id=user_id, text=text)
     except Exception as exc:
         logger.info("Could not notify %s user %s: %s", platform, user_id, exc)
+        return False
+    return True

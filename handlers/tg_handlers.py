@@ -17,6 +17,7 @@ from maxapi.types import InputMedia
 from maxapi.types.attachments.upload import AttachmentPayload, AttachmentUpload
 from pydantic import BaseModel
 
+import alerts
 import config
 import discovery
 import linking
@@ -462,6 +463,13 @@ async def send_to_max(
                         exc.size if exc.size is not None else "unknown",
                         TG_DOWNLOAD_LIMIT,
                     )
+                    if tg_chat_id is not None:
+                        await alerts.report(
+                            tg_chat_id,
+                            "Файл не попал в MAX: он больше 20 МБ, "
+                            "такие бот не может скачать из Telegram.",
+                            post=alerts.post_link(tg_chat_id, message.message_id),
+                        )
                     continue
                 if path:
                     temp_files.append(path)
@@ -627,9 +635,15 @@ async def _flush_album(album_key: str, version: int) -> None:
             for message in messages:
                 try:
                     await _forward_tg_post(message, max_channel_id)
-                except Exception:
+                except Exception as exc:
                     logger.exception(
                         "Album file %s was not forwarded to MAX", message.message_id
+                    )
+                    await alerts.report(
+                        tg_chat_id,
+                        "Файл из альбома не дошёл до MAX.",
+                        post=alerts.post_link(tg_chat_id, message.message_id),
+                        error=exc,
                     )
             return
         _mids, _dropped = await send_to_max(
@@ -652,6 +666,11 @@ async def _flush_album(album_key: str, version: int) -> None:
         _send_album(),
         name=f"tg-album-{album_key}",
         order_key=f"tg2max:{max_channel_id}",
+        on_error=alerts.on_error(
+            tg_chat_id,
+            "Альбом не дошёл до MAX.",
+            post=alerts.post_link(tg_chat_id, messages[0].message_id),
+        ),
     )
 
 
@@ -839,6 +858,11 @@ async def on_channel_post(message: TgMessage) -> None:
         _forward_tg_post(message, max_channel_id),
         name=f"tg2max-{tg_chat_id}-{message.message_id}",
         order_key=f"tg2max:{max_channel_id}",
+        on_error=alerts.on_error(
+            tg_chat_id,
+            "Пост не дошёл до MAX или дошёл не полностью.",
+            post=alerts.post_link(tg_chat_id, message.message_id),
+        ),
     )
 
 
@@ -869,6 +893,11 @@ async def on_edited_channel_post(message: TgMessage) -> None:
         _edit_max_from_tg(message, max_channel_id),
         name=f"tg-edit-{message.message_id}",
         order_key=f"tg2max:{max_channel_id}",
+        on_error=alerts.on_error(
+            tg_chat_id,
+            "Правка поста не дошла до MAX.",
+            post=alerts.post_link(tg_chat_id, message.message_id),
+        ),
     )
 
 

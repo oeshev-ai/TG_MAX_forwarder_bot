@@ -8,4 +8,5 @@ services:
     volumes:
       - ./.env:/app/.env:ro
       - ./data:/app/data
-    stop_grace_period: 20s
+    # Transfers finish before the bot stops; Docker waits only while they run.
+    stop_grace_period: 15m

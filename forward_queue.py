@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -33,6 +33,7 @@ class ForwardQueue:
         *,
         name: str | None = None,
         order_key: str | None = None,
+        on_error: Callable[[Exception], Awaitable[None]] | None = None,
     ) -> None:
         try:
             await self._slots.acquire()
@@ -55,10 +56,12 @@ class ForwardQueue:
                         await coro
                     except asyncio.CancelledError:
                         raise
-                    except Exception:
+                    except Exception as exc:
                         logger.exception(
                             "Background forward job failed (%s)", name or "job"
                         )
+                        if on_error is not None:
+                            await on_error(exc)
             finally:
                 if not started:
                     coro.close()
@@ -76,7 +79,9 @@ class ForwardQueue:
         task.add_done_callback(self._tasks.discard)
 
     async def drain(self) -> None:
-        if self._tasks:
+        # A handler that is still finishing can add one more job meanwhile.
+        while self._tasks:
+            logger.info("Waiting for %d forward job(s) to finish", len(self._tasks))
             await asyncio.gather(*tuple(self._tasks), return_exceptions=True)
 
 

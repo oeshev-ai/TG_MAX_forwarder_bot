@@ -97,7 +97,12 @@ async def main() -> None:
             pass
 
     max_task = asyncio.create_task(max_dp.start_polling(max_bot), name="max-polling")
-    tg_task = asyncio.create_task(tg_dp.start_polling(tg_bot), name="tg-polling")
+    # main() handles signals and closes the session after the queue is drained.
+    # aiogram would close it first and break transfers that are still running.
+    tg_task = asyncio.create_task(
+        tg_dp.start_polling(tg_bot, handle_signals=False, close_bot_session=False),
+        name="tg-polling",
+    )
     stopper = asyncio.create_task(stop_event.wait(), name="stop-waiter")
 
     done, _pending = await asyncio.wait(
@@ -110,6 +115,12 @@ async def main() -> None:
         stopper.cancel()
 
     logger.info("Stopping polling...")
+    if not tg_task.done():
+        # Cancelling start_polling would leave its inner polling task running.
+        try:
+            await tg_dp.stop_polling()
+        except RuntimeError:
+            pass  # not started yet
     for task in (max_task, tg_task):
         if not task.done():
             task.cancel()

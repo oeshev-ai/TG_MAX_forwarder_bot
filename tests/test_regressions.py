@@ -462,6 +462,193 @@ class CaptionLimitTests(unittest.TestCase):
         self.assertEqual(self._send_photo(fits, None), ([None], [fits]))
 
 
+class AlertTests(_MapCase):
+    def _report(self, *, alert_id, pair, reachable) -> list[tuple[str, int, str]]:
+        import alerts
+        import config
+
+        told: list[tuple[str, int, str]] = []
+
+        async def _notify(platform, user_id, text):
+            told.append((platform, user_id, text))
+            return platform in reachable
+
+        with (
+            mock.patch.object(config, "ALERT_TG_USER_ID", alert_id),
+            mock.patch.object(alerts.pairs, "pair_by_tg", return_value=pair),
+            mock.patch.object(alerts.discovery, "get_channel", return_value=None),
+            mock.patch.object(alerts.linking, "notify", _notify),
+        ):
+            asyncio.run(
+                alerts.report(TG, "Беда", post="p", error=RuntimeError("bot123:secret"))
+            )
+        return told
+
+    def test_owner_and_alert_user_are_told_once_each(self) -> None:
+        pair = {"linked_by_tg": 5, "linked_by_max": 6}
+        told = self._report(alert_id=7, pair=pair, reachable={"tg"})
+        self.assertEqual({item[:2] for item in told}, {("tg", 5), ("tg", 7)})
+        same = self._report(alert_id=5, pair=pair, reachable={"tg"})
+        self.assertEqual([item[:2] for item in same], [("tg", 5)])
+
+    def test_max_is_used_when_telegram_is_unreachable(self) -> None:
+        pair = {"linked_by_tg": 5, "linked_by_max": 6}
+        told = self._report(alert_id=None, pair=pair, reachable={"max"})
+        self.assertEqual([item[:2] for item in told], [("tg", 5), ("max", 6)])
+
+    def test_error_text_is_not_sent(self) -> None:
+        told = self._report(
+            alert_id=5, pair={"linked_by_tg": None}, reachable={"tg"}
+        )
+        self.assertIn("RuntimeError", told[0][2])
+        self.assertNotIn("secret", told[0][2])
+
+    def _post_with(self, **patches) -> list[str]:
+        from forward_queue import ForwardQueue
+        from handlers import tg_handlers
+
+        problems: list[str] = []
+
+        async def _report(_channel, problem, **_kwargs):
+            problems.append(problem)
+
+        async def run() -> None:
+            queue = ForwardQueue()
+            with (
+                mock.patch.object(tg_handlers, "forward_queue", queue),
+                mock.patch("alerts.report", _report),
+                mock.patch("retry_util.asyncio.sleep", mock.AsyncMock()),
+                mock.patch.object(
+                    tg_handlers.max_bot, "send_message", patches["send"]
+                ),
+            ):
+                await tg_handlers.on_channel_post(
+                    _tg_message(88, caption="t", video=patches.get("video"))
+                )
+                await queue.drain()
+
+        asyncio.run(run())
+        return problems
+
+    def test_failed_post_is_reported(self) -> None:
+        send = mock.AsyncMock(side_effect=RuntimeError("down"))
+        problems = self._post_with(send=send)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("не дошёл до MAX", problems[0])
+
+    def test_too_large_file_is_reported_and_text_is_sent(self) -> None:
+        send = mock.AsyncMock(return_value=_max_result("mid-88"))
+        video = SimpleNamespace(
+            file_id="v", file_unique_id="u", file_name="v.mp4", file_size=30 * 1024**2
+        )
+        problems = self._post_with(send=send, video=video)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("больше 20 МБ", problems[0])
+        send.assert_awaited_once()
+
+
+class ShutdownTests(unittest.TestCase):
+    def test_transfer_finishes_before_the_session_is_closed(self) -> None:
+        """Run the real aiogram polling loop and stop it during a transfer."""
+        import main
+        from aiogram import Dispatcher
+        from forward_queue import ForwardQueue
+
+        events: list[str] = []
+        queue = ForwardQueue()
+
+        async def run() -> None:
+            release = asyncio.Event()
+
+            async def _transfer() -> None:
+                events.append("started")
+                await release.wait()
+                events.append("finished")
+
+            async def _forever(*_args, **_kwargs) -> None:
+                await asyncio.Event().wait()
+
+            async def _tg_polling(*_args, **_kwargs) -> None:
+                await queue.submit(_transfer())
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    events.append("polling stopped")
+                    release.set()
+
+            async def _close() -> None:
+                events.append("closed")
+
+            async def _max_polling(_bot) -> None:
+                # Ends once the transfer runs: main() then stops everything.
+                while "started" not in events:
+                    await asyncio.sleep(0)
+
+            dispatcher = Dispatcher()
+            dispatcher.channel_post.register(_forever)
+            bot = SimpleNamespace(session=SimpleNamespace(close=_close))
+            with (
+                mock.patch.object(dispatcher, "_polling", _tg_polling),
+                mock.patch.object(main, "tg_dp", dispatcher),
+                mock.patch.object(main, "tg_bot", bot),
+                mock.patch.object(
+                    main, "max_dp", SimpleNamespace(start_polling=_max_polling)
+                ),
+                mock.patch.object(main, "max_bot", SimpleNamespace()),
+                mock.patch.object(main, "max_media_bot", SimpleNamespace()),
+                mock.patch.object(main, "forward_queue", queue),
+                mock.patch.object(main.pairs, "load"),
+                mock.patch.object(main.linking, "remember_bots", mock.AsyncMock()),
+                mock.patch.object(main.discovery, "log_discovery_summary"),
+                mock.patch.object(main.heartbeat, "install"),
+                mock.patch.object(main.message_map, "preload"),
+                mock.patch.object(main.message_map, "flush"),
+                mock.patch.object(main.signal, "signal"),
+            ):
+                await asyncio.wait_for(main.main(), timeout=10)
+
+        asyncio.run(run())
+        self.assertEqual(
+            events, ["started", "polling stopped", "finished", "closed"]
+        )
+
+
+class SharedLinkTests(unittest.TestCase):
+    def test_link_from_the_text_is_not_added_again(self) -> None:
+        from handlers import max_handlers
+
+        def caption(text: str, url: str = "http://github.com/me") -> str | None:
+            share = SimpleNamespace(payload=SimpleNamespace(url=url))
+            with mock.patch.object(max_handlers, "Share", SimpleNamespace):
+                return max_handlers._telegram_caption(text, [share])
+
+        # MAX attaches a preview of a link that is already in the text.
+        for text in (
+            'See <a href="github.com/me">github.com/me</a>.',
+            "See https://github.com/me/",
+        ):
+            self.assertEqual(caption(text), text)
+        escaped = '<a href="https://a.ru/?x=1&amp;y=2">here</a>'
+        self.assertEqual(caption(escaped, "https://a.ru/?x=1&y=2"), escaped)
+        # A longer address is a different page, so the shared one is kept.
+        other = "See github.com/me/repo"
+        self.assertEqual(caption(other), f"{other}\nhttp://github.com/me")
+        self.assertEqual(caption(""), "http://github.com/me")
+
+
+class TelegramTextLimitTests(unittest.TestCase):
+    def test_tags_do_not_split_a_text_that_fits(self) -> None:
+        from aiogram.enums import ParseMode
+        from formatting import split_telegram_text
+
+        fits = "<b>" + "a" * 4090 + "</b>&amp;"
+        self.assertEqual(
+            split_telegram_text(fits, ParseMode.HTML), [(fits, ParseMode.HTML)]
+        )
+        long = "<b>" + "a " * 2100 + "</b>"
+        self.assertEqual(len(split_telegram_text(long, ParseMode.HTML)), 2)
+
+
 class AlbumChunkTests(unittest.TestCase):
     def test_no_chunk_is_above_ten_or_single(self) -> None:
         from media_limits import album_chunks

@@ -54,3 +54,6 @@ def _run(main, **kwargs):
 
 
 asyncio.run = _run
+
+# A real .env must not make tests message a person.
+os.environ["ALERT_TG_USER_ID"] = ""

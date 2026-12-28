@@ -27,6 +27,7 @@ from maxapi.types.attachments.location import Location
 from maxapi.types.attachments.share import Share
 from maxapi.types.attachments.video import Video
 
+import alerts
 import config
 import discovery
 import linking
@@ -439,13 +440,21 @@ def _caption_too_long(caption: str, parse_mode) -> bool:
     return len(visible) > TG_CAPTION_LIMIT
 
 
+def _has_link(text: str, url: str) -> bool:
+    """True when the text already shows or links this address."""
+    address = re.sub(r"^https?://", "", url).rstrip("/")
+    pattern = re.escape(address) + r"/?(?![\w/?&=#-])"
+    return re.search(pattern, html.unescape(text)) is not None
+
+
 def _telegram_caption(text: str, attachments) -> str | None:
     share_urls: list[str] = []
     for attachment in attachments or []:
         if isinstance(attachment, Share):
             payload = getattr(attachment, "payload", None)
             url = getattr(payload, "url", None)
-            if url:
+            # MAX also attaches a preview of a link that is in the text.
+            if url and not _has_link(text, url):
                 share_urls.append(url)
     caption = text or None
     if share_urls:
@@ -480,6 +489,13 @@ async def send_to_telegram(
                 continue
             fitted.append(upload)
         files = fitted
+        if skipped_upload:
+            await alerts.report(
+                tg_channel_id,
+                "Файл из MAX не попал в Telegram: он больше 50 МБ, "
+                "такие бот не может отправить.",
+                post=alerts.excerpt(text if parse_mode is None else html_to_plain(text)),
+            )
 
         caption = _telegram_caption(text, attachments)
 
@@ -1304,6 +1320,11 @@ async def _apply_max_edit_to_tg(
             mid,
             old_ids,
         )
+        await alerts.report(
+            tg_channel_id,
+            "Правка из MAX применилась в Telegram не полностью.",
+            post=alerts.post_link(tg_channel_id, old_ids[0]),
+        )
         return
 
     try:
@@ -1321,6 +1342,12 @@ async def _apply_max_edit_to_tg(
             mid,
             old_ids,
             exc,
+        )
+        await alerts.report(
+            tg_channel_id,
+            "Правка из MAX не дошла до Telegram.",
+            post=alerts.excerpt(text if parse_mode is None else html_to_plain(text)),
+            error=exc,
         )
         return
 
@@ -1475,6 +1502,11 @@ async def on_max_channel_post(event: MessageCreated) -> None:
         _forward_max_post(max_channel_id, tg_channel_id, event.message),
         name=f"max2tg-{max_channel_id}",
         order_key=f"max2tg:{tg_channel_id}",
+        on_error=alerts.on_error(
+            tg_channel_id,
+            "Пост из MAX не дошёл до Telegram или дошёл не полностью.",
+            post=alerts.excerpt(getattr(event.message.body, "text", None)),
+        ),
     )
 
 
@@ -1501,6 +1533,11 @@ async def on_max_channel_edited(event: MessageEdited) -> None:
         ),
         name=f"max-edit-{mid}",
         order_key=f"max2tg:{tg_channel_id}",
+        on_error=alerts.on_error(
+            tg_channel_id,
+            "Правка из MAX не дошла до Telegram.",
+            post=alerts.excerpt(getattr(event.message.body, "text", None)),
+        ),
     )
 
 

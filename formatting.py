@@ -226,10 +226,14 @@ def split_telegram_text(
     *,
     limit: int = 4096,
 ) -> list[tuple[str, ParseMode | None]]:
-    """Split text for the Telegram message limit, keeping HTML tags closed in each part."""
+    """Split text for the Telegram message limit, keeping HTML tags closed in each part.
+
+    Telegram applies the limit after parsing, so a text that fits without its
+    tags stays whole.
+    """
     if not text:
         return []
-    if len(text) <= limit:
+    if len(text if parse_mode is None else html_to_plain(text)) <= limit:
         return [(text, parse_mode)]
     if parse_mode is not None:
         html_chunks = _split_html(text, limit)
